@@ -287,7 +287,18 @@ pub(crate) fn read_investigation_evals(
             &sources.sessions_dir,
             &[lane_key.as_str(), EVALS_DIR],
             alert_id,
-        )?;
+        );
+        // A problem with the general lane's directory is an error, as
+        // before. A specialist's directory is only skipped: one lane must
+        // not be able to take the endpoint down for every alert.
+        let found = match found {
+            Ok(found) => found,
+            Err(e) if evals_from_general_lane(sources, lane_key) => return Err(e),
+            Err(e) => {
+                tracing::warn!(lane = %lane_key, err = %e, "skipping a specialist lane's evals directory");
+                continue;
+            }
+        };
         for (name, value) in found {
             if !evals.iter().any(|(n, _)| *n == name) {
                 evals.push((name, value));
@@ -320,6 +331,11 @@ pub(crate) fn read_investigation_evals(
         }
     }
     Ok(evals.into_iter().map(|(_, v)| v).collect())
+}
+
+/// Whether `lane_key` is the first (general) investigation lane.
+fn evals_from_general_lane(sources: &EvalSources, lane_key: &str) -> bool {
+    sources.lane_keys.first().is_some_and(|k| k == lane_key)
 }
 
 /// One entry of `GET /templates`.

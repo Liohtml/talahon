@@ -136,6 +136,9 @@ pub const GROUP_MEMORY_FILE: &str = "MEMORY.md";
 /// Investigation templates the model follows as instructions: always
 /// bind-mounted read-only over `/workspace/group/prompts` (N-2).
 pub const GROUP_PROMPTS_DIR: &str = "prompts";
+/// Directory (below the group folder) with the specialist investigators'
+/// briefs, which the model follows as instructions.
+pub const GROUP_SPECIALISTS_DIR: &str = "specialists";
 /// Entries of the prompts directory inspected for symlinks.
 const MAX_PROMPT_ENTRIES: usize = 4096;
 /// IPC sub-directories created for every lane.
@@ -1517,6 +1520,9 @@ pub fn build_mounts(req: &MountRequest<'_>) -> Result<Vec<VolumeMount>> {
     }
     // N-2: investigation templates the model follows as instructions.
     mounts.push(bind_group_dir(req, &group_dir, GROUP_PROMPTS_DIR)?);
+    // The specialists' briefs are instructions too: no lane may rewrite
+    // what another specialist is told.
+    mounts.push(bind_group_dir(req, &group_dir, GROUP_SPECIALISTS_DIR)?);
 
     let global_dir = layout.groups_dir.join("global");
     if global_dir.is_dir() {
@@ -2844,6 +2850,20 @@ mod tests {
             assert_eq!(
                 mounts[pi].host_path,
                 fx.root.join("groups").join(folder).join(GROUP_PROMPTS_DIR)
+            );
+            // The specialists' briefs are bound read-only the same way.
+            let si = mounts
+                .iter()
+                .position(|m| m.container_path == "/workspace/group/specialists")
+                .unwrap();
+            assert!(gi < si);
+            assert!(mounts[si].readonly);
+            assert_eq!(
+                mounts[si].host_path,
+                fx.root
+                    .join("groups")
+                    .join(folder)
+                    .join(GROUP_SPECIALISTS_DIR)
             );
         }
         // Existing templates are left untouched.

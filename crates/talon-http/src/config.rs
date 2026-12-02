@@ -25,8 +25,8 @@
 //! | `TALAHON_PALACE_HOST_EXEC` | unset | `unsafe` runs `mempalace/palace-call.sh` **on the host** when no palace runner is supplied. DANGEROUS: agents can write `mempalace-data/`, so this allows host code execution (MYTH-01) |
 //! | `COPILOT_HTTP_MAX_USER_LANES` | `256` | Cap on in-memory per-user lanes |
 //! | `COPILOT_HTTP_MAX_STREAMS` | `256` | Cap on concurrently open SSE streams |
-//! | `COPILOT_SPECIALISTS` | `all` | Specialist investigation lanes that exist besides the general one: `all`, `off`, or a comma-separated list of `phishing`, `malware`, `ransomware`, `identity`, `network` |
-//! | `COPILOT_SPECIALIST_<NAME>_MCP_SERVERS` | built-in list | MCP servers (names from `.mcp.json`) the specialist `<NAME>` is given, comma-separated; `*` gives it every server |
+//! | `COPILOT_SPECIALISTS` | `all` | Specialist investigators alerts are routed to, besides the general one: `all`, `off`, or a comma-separated list of `phishing`, `malware`, `ransomware`, `identity`, `network` |
+//! | `COPILOT_SPECIALIST_<NAME>_MCP_SERVERS` | built-in list | MCP servers (names from `.mcp.json`) the specialist `<NAME>` is given, comma-separated and including `copilot` and `mysql`; `*` gives it every server |
 //! | `COPILOT_EVALS_LEGACY_GROUP_DIR` | `false` | Migration only: `GET /evals` also reads the old `groups/<folder>/evals/`, which every CoPilot lane can write (forgeable records, N-2) |
 //!
 //! Eval records are served from the investigation lanes' private state
@@ -55,8 +55,10 @@ use crate::lanes::INVESTIGATE_SESSION_KEY;
 use crate::palace::{HOST_EXEC_ENV, HOST_EXEC_UNSAFE};
 use crate::specialist::Specialist;
 
-/// `COPILOT_SPECIALISTS`: which specialist lanes exist.
+/// `COPILOT_SPECIALISTS`: which specialists alerts are routed to.
 pub const SPECIALISTS_ENV: &str = "COPILOT_SPECIALISTS";
+/// MCP servers no specialist works without.
+const REQUIRED_SPECIALIST_MCP_SERVERS: [&str; 2] = ["copilot", "mysql"];
 /// Most MCP server names accepted in one specialist list.
 const MAX_SPECIALIST_MCP_SERVERS: usize = 64;
 
@@ -123,6 +125,15 @@ fn parse_mcp_servers(key: &str, value: &str) -> Result<Vec<String>> {
         return Err(Error::Config(format!(
             "{key} names no MCP server (use * for every server)"
         )));
+    }
+    // The investigation prompt looks the alert up through `mysql` and
+    // writes the report back through `copilot`.
+    for required in REQUIRED_SPECIALIST_MCP_SERVERS {
+        if !out.iter().any(|n| n == required) {
+            return Err(Error::Config(format!(
+                "{key} must include {required}: without it a specialist cannot look up the alert or write its report back"
+            )));
+        }
     }
     if out.len() > MAX_SPECIALIST_MCP_SERVERS {
         return Err(Error::Config(format!("{key} names too many MCP servers")));
@@ -274,8 +285,8 @@ pub struct HttpConfig {
     pub max_streams: usize,
     /// Seed the (paused) 15-minute alert digest task on connect.
     pub seed_digest_task: bool,
-    /// Specialist investigation lanes that exist besides the general one
-    /// (`COPILOT_SPECIALISTS`).
+    /// Specialists that alerts are routed to (`COPILOT_SPECIALISTS`). The
+    /// lanes of the others still exist but receive nothing new.
     pub specialists: Vec<Specialist>,
     /// Operator-chosen MCP servers per specialist
     /// (`COPILOT_SPECIALIST_<NAME>_MCP_SERVERS`); an empty list means every
@@ -423,7 +434,7 @@ impl HttpConfig {
         Ok(cfg)
     }
 
-    /// Whether `specialist` has a lane of its own.
+    /// Whether alerts are routed to `specialist`.
     pub fn specialist_enabled(&self, specialist: Specialist) -> bool {
         self.specialists.contains(&specialist)
     }
@@ -437,10 +448,12 @@ impl HttpConfig {
     }
 
     /// Session keys of every investigation lane: the general one first,
-    /// then the enabled specialists.
+    /// then every specialist. A specialist that is switched off keeps its
+    /// lane (only the routing changes), so work queued for it earlier and
+    /// records it wrote stay reachable.
     pub fn investigation_session_keys(&self) -> Vec<String> {
         std::iter::once(self.investigation_session_key().to_string())
-            .chain(self.specialists.iter().map(|s| specialist_session_key(*s)))
+            .chain(Specialist::ALL.iter().map(|s| specialist_session_key(*s)))
             .collect()
     }
 
@@ -589,10 +602,8 @@ mod tests {
         for off in ["off", "none", "false", "0", "OFF"] {
             let cfg = load(&format!("COPILOT_SPECIALISTS={off}\n")).unwrap();
             assert!(cfg.specialists.is_empty(), "{off}");
-            assert_eq!(
-                cfg.investigation_session_keys(),
-                vec!["copilot-investigate"]
-            );
+            // The lanes stay; only the routing is off.
+            assert_eq!(cfg.investigation_session_keys().len(), 6);
         }
         let cfg = load("COPILOT_SPECIALISTS=ransomware, Phishing,ransomware\n").unwrap();
         assert_eq!(
@@ -633,6 +644,9 @@ mod tests {
         );
         assert!(load("COPILOT_SPECIALIST_PHISHING_MCP_SERVERS=co pilot\n").is_err());
         assert!(load("COPILOT_SPECIALIST_PHISHING_MCP_SERVERS=,\n").is_err());
+        // A specialist that cannot look up alerts or write back is refused.
+        assert!(load("COPILOT_SPECIALIST_PHISHING_MCP_SERVERS=copilot,opensearch\n").is_err());
+        assert!(load("COPILOT_SPECIALIST_PHISHING_MCP_SERVERS=mysql,opensearch\n").is_err());
     }
 
     #[test]

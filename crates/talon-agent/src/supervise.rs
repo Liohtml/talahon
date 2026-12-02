@@ -750,14 +750,15 @@ pub async fn supervise_main(cfg: SuperviseConfig) -> i32 {
         Ok(b) => b,
         Err(e) => return fail(e.to_string()),
     };
-    match parse_input(&bytes) {
+    let selected_servers = match parse_input(&bytes) {
         Ok(input) => {
             if let Some(llm) = &input.llm {
                 logging::register_secret(&llm.token);
             }
+            input.mcp_servers
         }
         Err(e) => return fail(e.to_string()),
-    }
+    };
 
     // 2. Identities.
     let passwd = std::fs::read_to_string(&cfg.passwd_file).unwrap_or_default();
@@ -772,7 +773,13 @@ pub async fn supervise_main(cfg: SuperviseConfig) -> i32 {
 
     // 3./4. MCP servers.
     let mut servers: Vec<RunningServer> = Vec::new();
-    let mcp_config = mcp::load_mcp_config(&cfg.run.paths.mcp_config);
+    // A lane's tool selection also decides which servers are started: a
+    // server left running would keep a socket the agent could reach on its
+    // own, around the restricted tool list.
+    let mcp_config = mcp::restrict_servers(
+        mcp::load_mcp_config(&cfg.run.paths.mcp_config),
+        &selected_servers,
+    );
     for (name, error) in &mcp_config.invalid {
         tracing::warn!(server = %name, %error, "invalid MCP server entry ignored");
     }

@@ -284,7 +284,7 @@ errors are `{"error": "…"}`.
 | `GET /v2/health` | Overall state (`ok`, `degraded`, `down`), version, uptime and one entry per component: `api`, `database`, `queue`, `gateway`, and `model` for a vLLM server (the Anthropic API is not probed). `config` holds the model names and `v2_api: false`. Checked at most every 15 s, each part with a 4 s deadline | the AI Analyst page's health dashboard (`GET /api/talon/health`) |
 | `GET /v2/health/history?hours=24\|168` | Per component, how many checks were ok / warn / fail in each 5-minute bucket. Kept in memory for seven days; empty again after a restart | same |
 | `GET /v2/health/metrics?hours=24\|168` | Per 5-minute bucket: investigations completed and failed, their duration p50 / p95 (creation to completion, queue time included) and the deepest queue. Computed at most once a minute per window. Tool calls, model errors and cost are not measured and not sent | same |
-| `POST /investigate` | Queue an investigation `{alert_id, customer_code, triggered_by?, template_override?, category?, alert_name?}` → 202 `{job_id, status, template_override, specialist, deduplicated}` (200 when deduplicated) | `POST /api/talon/investigate`, `POST /api/ai_analyst/reports/{id}/replay`, ingest auto-trigger, Customer Portal requests |
+| `POST /investigate` | Queue an investigation `{alert_id, customer_code, triggered_by?, template_override?, category?, alert_name?}` → 202 `{job_id, status, template_override, specialist, deduplicated}` (`specialist` only on 202) (200 when deduplicated) | `POST /api/talon/investigate`, `POST /api/ai_analyst/reports/{id}/replay`, ingest auto-trigger, Customer Portal requests |
 | `GET /investigations[/{id}]` | Recent investigations / one job by **job id** | — |
 | `GET /templates` | Prompt templates for overrides | `GET /api/talon/templates` |
 | `POST /message` | Chat, answered as SSE `data: {"type":"text","content":…}` … `data: {"type":"done"}` | `POST /api/talon/message` (lane = the CoPilot user) |
@@ -608,12 +608,14 @@ handles every alert that names no specialist.
 `category` wins over `alert_name`. Names are matched without regard to case,
 with or without the brackets. A name Talahon does not know, a missing
 category and a specialist that is switched off all go to the general
-investigator; none of them is an error. The answer says who took the alert
-(`"specialist": "phishing"`, or `null` for the general investigator). The
+investigator; none of them is an error. The 202 answer says who took the alert
+(`"specialist": "phishing"`, or `null` for the general investigator); the
+200 answer for a deduplicated trigger does not carry the field. The
 alert title is used for routing only and is never put into the prompt.
 
 **Priority.** Ransomware waits ahead of every other lane for a free container
-slot. A running investigation is not interrupted, so keep
+slot, and a container that only waits for input (an idle chat) is closed to
+make room. A running investigation or answer is not interrupted, so keep
 `MAX_CONCURRENT_CONTAINERS` high enough that a slot frees up soon.
 
 **Parallel work needs capacity.** Each lane runs one investigation at a time,
@@ -625,15 +627,24 @@ them on servers that split one window across slots.
 
 | Key | Default | Meaning |
 |---|---|---|
-| `COPILOT_SPECIALISTS` | `all` | `all`, `off`, or a list such as `ransomware,phishing` |
+| `COPILOT_SPECIALISTS` | `all` | Which specialists alerts are routed to: `all`, `off`, or a list such as `ransomware,phishing`. Work already queued for a specialist that is switched off still runs |
 | `COPILOT_SPECIALIST_<NAME>_MCP_SERVERS` | built-in list | MCP servers for that specialist, e.g. `COPILOT_SPECIALIST_PHISHING_MCP_SERVERS=copilot,mysql,opensearch,cve`; `*` gives it every server |
 
 Built-in lists: every specialist gets `copilot`, `mysql`, `opensearch`,
 `opensearch_anon`, `mempalace`, `cve` and `shuffle`; `malware` and
 `ransomware` add `wazuh` and `velociraptor`; `identity` and `network` add
-`wazuh`. A name that `.mcp.json` does not define is ignored. A specialist
-must keep `copilot` and `mysql`, or it cannot look up the alert and write
-its report back.
+`wazuh`. A name that `.mcp.json` does not define is reported to the model as
+unavailable. A list of your own must include `copilot` and `mysql` (Talahon
+refuses to start otherwise): without them a specialist cannot look up the
+alert or write its report back.
+
+Servers outside a specialist's list are not started in its container. This
+needs an agent image built from the same version as the host
+(`./container/build.sh`); an older image ignores the selection and gives the
+specialist every server.
+
+The briefs are bound read-only into every container, like the prompt
+templates, so no investigation can rewrite what a specialist is told.
 
 Verdicts, reports and eval records work as for the general investigator;
 `GET /evals/{alert_id}` and `POST /session/reset` with scope `investigate`

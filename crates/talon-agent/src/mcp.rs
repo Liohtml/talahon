@@ -45,19 +45,24 @@ pub fn load_mcp_config(path: &Path) -> McpConfigFile {
 }
 
 /// Keep only the servers named in `allowed` (the lane's tool selection).
-/// An empty list keeps every server. Names that match no configured server
-/// are logged: a typo would otherwise silently take tools away.
+/// An empty list keeps every server. A selected name that matches no
+/// configured server is logged and kept as an invalid entry, so the model
+/// is told the server is unavailable instead of silently missing tools.
 pub fn restrict_servers(mut config: McpConfigFile, allowed: &[String]) -> McpConfigFile {
     if allowed.is_empty() {
         return config;
     }
+    config.mcp_servers.retain(|name, _| allowed.contains(name));
+    config.invalid.retain(|name, _| allowed.contains(name));
     for name in allowed {
         if !config.mcp_servers.contains_key(name) && !config.invalid.contains_key(name) {
             tracing::warn!(server = %name, "MCP server selected for this lane is not configured");
+            config.invalid.insert(
+                name.clone(),
+                "selected for this lane but not configured".to_string(),
+            );
         }
     }
-    config.mcp_servers.retain(|name, _| allowed.contains(name));
-    config.invalid.retain(|name, _| allowed.contains(name));
     tracing::info!(
         servers = ?config.mcp_servers.keys().collect::<Vec<_>>(),
         "MCP servers restricted for this lane"
@@ -180,10 +185,11 @@ mod tests {
         let c = restrict_servers(all(), &[]);
         assert_eq!(c.len(), 2);
         assert!(c.invalid.contains_key("bad"));
-        // A selection keeps the named servers only; unknown names are ignored.
+        // A selection keeps the named servers only.
         let c = restrict_servers(all(), &["siem".to_string(), "missing".to_string()]);
         assert_eq!(c.mcp_servers.keys().collect::<Vec<_>>(), vec!["siem"]);
-        assert!(c.invalid.is_empty());
+        // The unknown name is reported as unavailable, not dropped.
+        assert_eq!(c.invalid.keys().collect::<Vec<_>>(), vec!["missing"]);
     }
 
     #[tokio::test]

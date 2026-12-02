@@ -46,8 +46,8 @@ pub mod snapshot;
 pub use args::{ResourceLimits, RunAs, build_run_args, container_name};
 pub use mounts::{
     GROUP_INSTRUCTIONS_FILE, GROUP_LEGACY_INSTRUCTIONS_FILE, GROUP_MEMORY_FILE, GROUP_PROMPTS_DIR,
-    ISOLATED_MCPS, MountLayout, MountOptions, MountRequest, SecretScanLimits, VolumeMount,
-    build_mounts,
+    GROUP_SPECIALISTS_DIR, ISOLATED_MCPS, MountLayout, MountOptions, MountRequest,
+    SecretScanLimits, VolumeMount, build_mounts,
 };
 pub use palace::{MCP_PALACE_GID, MCP_PALACE_UID, PalaceRunSpec, build_palace_run_args};
 pub use parser::{OutputParser, ParseEvent};

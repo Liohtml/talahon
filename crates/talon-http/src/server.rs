@@ -273,7 +273,10 @@ impl HttpState {
         // Specialists: the investigation lane again, each with its own
         // session (and so its own queue, state directory and reports) and
         // a tool selection of its own.
-        for sp in s.config.specialists.iter().copied() {
+        // Every specialist gets its lane, also one that is switched off:
+        // the setting only decides the routing, so work queued for a lane
+        // before a restart is not stranded.
+        for sp in Specialist::ALL {
             let key = crate::config::specialist_session_key(sp);
             let mut container_config = investigate.container_config.clone().unwrap_or_default();
             container_config.mcp_servers = s.config.specialist_mcp_servers(sp);
@@ -292,7 +295,7 @@ impl HttpState {
         }
     }
 
-    /// JIDs of every investigation lane: the general one, then the enabled
+    /// JIDs of every investigation lane: the general one, then the
     /// specialists.
     pub fn investigation_lane_jids(&self) -> Vec<String> {
         self.0.investigation_lane_jids()
@@ -415,8 +418,7 @@ impl Shared {
     pub(crate) fn investigation_lane_jids(&self) -> Vec<String> {
         std::iter::once(self.lanes.investigate.clone())
             .chain(
-                self.config
-                    .specialists
+                Specialist::ALL
                     .iter()
                     .map(|sp| self.lanes.specialist_lane(*sp)),
             )

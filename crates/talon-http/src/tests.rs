@@ -563,27 +563,30 @@ async fn reset_without_body_or_user_targets_the_anon_lane() {
 
 #[tokio::test]
 async fn reset_all_enumerates_every_user_lane() {
-    // Specialist lanes have their own reset test.
-    let h = Harness::with_config(|c| c.specialists.clear());
-    h.state.register_base_lanes().await;
+    let h = connected_harness().await;
     lane_for(&h, json!("1"), None).await;
     lane_for(&h, json!("2"), None).await;
     let res = h
         .send(authed("POST", "/session/reset", Some(r#"{"scope":"all"}"#)))
         .await;
     let v = body_json(res).await;
-    assert_eq!(v["cleared"], 4);
+    // Chat, the general investigation lane, the specialists, both users.
+    assert_eq!(v["cleared"], 4 + Specialist::ALL.len());
     let mut cleared = h.host.cleared();
     cleared.sort();
-    assert_eq!(
-        cleared,
-        vec![
-            COPILOT_JID.to_string(),
-            INVESTIGATE_JID.to_string(),
-            lane_jid_for_user("1"),
-            lane_jid_for_user("2"),
-        ]
+    let mut expected = vec![
+        COPILOT_JID.to_string(),
+        INVESTIGATE_JID.to_string(),
+        lane_jid_for_user("1"),
+        lane_jid_for_user("2"),
+    ];
+    expected.extend(
+        Specialist::ALL
+            .iter()
+            .map(|sp| format!("{INVESTIGATE_JID}:{}", sp.slug())),
     );
+    expected.sort();
+    assert_eq!(cleared, expected);
 }
 
 #[tokio::test]
@@ -592,7 +595,7 @@ async fn reset_reports_only_lanes_that_were_cleared() {
         strict_clear: true,
         ..FakeHost::default()
     };
-    let h = Harness::with(|c| c.specialists.clear(), MemoryStore::default(), host);
+    let h = Harness::with(|_| {}, MemoryStore::default(), host);
     h.state.register_base_lanes().await;
     let res = h
         .send(authed(
@@ -609,7 +612,10 @@ async fn reset_reports_only_lanes_that_were_cleared() {
             Some(r#"{"scope":"investigate"}"#),
         ))
         .await;
-    assert_eq!(body_json(res).await["lanes"], json!([INVESTIGATE_JID]));
+    // Every registered investigation lane is reported, the general first.
+    let lanes = body_json(res).await["lanes"].clone();
+    assert_eq!(lanes[0], INVESTIGATE_JID);
+    assert_eq!(lanes.as_array().unwrap().len(), 1 + Specialist::ALL.len());
 }
 
 #[tokio::test]
@@ -984,7 +990,9 @@ async fn a_category_routes_the_alert_to_its_specialist() {
 async fn a_switched_off_specialist_falls_back_to_the_general_lane() {
     let h = Harness::with_config(|c| c.specialists = vec![Specialist::Ransomware]);
     h.state.register_base_lanes().await;
-    assert!(h.host.group("http:copilot:investigate:phishing").is_none());
+    // The lane still exists (work queued earlier must be able to run);
+    // nothing new is routed to it.
+    assert!(h.host.group("http:copilot:investigate:phishing").is_some());
     assert!(
         h.host
             .group("http:copilot:investigate:ransomware")
