@@ -44,6 +44,32 @@ pub fn load_mcp_config(path: &Path) -> McpConfigFile {
     }
 }
 
+/// Keep only the servers named in `allowed` (the lane's tool selection).
+/// An empty list keeps every server. A selected name that matches no
+/// configured server is logged and kept as an invalid entry, so the model
+/// is told the server is unavailable instead of silently missing tools.
+pub fn restrict_servers(mut config: McpConfigFile, allowed: &[String]) -> McpConfigFile {
+    if allowed.is_empty() {
+        return config;
+    }
+    config.mcp_servers.retain(|name, _| allowed.contains(name));
+    config.invalid.retain(|name, _| allowed.contains(name));
+    for name in allowed {
+        if !config.mcp_servers.contains_key(name) && !config.invalid.contains_key(name) {
+            tracing::warn!(server = %name, "MCP server selected for this lane is not configured");
+            config.invalid.insert(
+                name.clone(),
+                "selected for this lane but not configured".to_string(),
+            );
+        }
+    }
+    tracing::info!(
+        servers = ?config.mcp_servers.keys().collect::<Vec<_>>(),
+        "MCP servers restricted for this lane"
+    );
+    config
+}
+
 /// The started servers plus the names of servers that are unavailable.
 pub struct McpSetup {
     /// Running manager (`None` when no server is configured).
@@ -145,6 +171,25 @@ mod tests {
         let c = load_mcp_config(&p);
         assert_eq!(c.len(), 1);
         assert!(c.invalid.contains_key("bad"));
+    }
+
+    #[test]
+    fn a_lane_selection_keeps_only_the_named_servers() {
+        let all = || {
+            McpConfigFile::parse(
+                r#"{"mcpServers":{"siem":{"command":"/x"},"edr":{"command":"/y"},"bad":7}}"#,
+            )
+            .unwrap()
+        };
+        // No selection: everything stays.
+        let c = restrict_servers(all(), &[]);
+        assert_eq!(c.len(), 2);
+        assert!(c.invalid.contains_key("bad"));
+        // A selection keeps the named servers only.
+        let c = restrict_servers(all(), &["siem".to_string(), "missing".to_string()]);
+        assert_eq!(c.mcp_servers.keys().collect::<Vec<_>>(), vec!["siem"]);
+        // The unknown name is reported as unavailable, not dropped.
+        assert_eq!(c.invalid.keys().collect::<Vec<_>>(), vec!["missing"]);
     }
 
     #[tokio::test]

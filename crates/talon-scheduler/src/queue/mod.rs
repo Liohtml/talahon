@@ -3,7 +3,8 @@
 //! A *lane* is a chat JID. At most one job (a message run or a scheduled
 //! task) runs per lane, and at most [`QueueConfig::max_concurrent`] jobs run
 //! in total. Lanes that cannot start because the limit is reached wait in a
-//! FIFO list. When a job finishes, the lane's own pending work runs next —
+//! FIFO list; lanes marked with [`GroupQueue::set_priority`] wait ahead of
+//! the others. When a job finishes, the lane's own pending work runs next —
 //! tasks before messages, because messages are re-discovered from the
 //! database but queued tasks are not; after a task, though, pending
 //! messages go first, so a backlog of tasks cannot keep a chat waiting —
@@ -17,7 +18,7 @@
 //! an `.await`, and it lets [`GroupQueue::status`] stay synchronous for
 //! `ChannelHost::queue_status`.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -265,14 +266,43 @@ struct State {
     lanes: HashMap<String, Lane>,
     active_count: usize,
     waiting: VecDeque<String>,
+    /// Lanes that go ahead of ordinary lanes when waiting for a slot.
+    priority: HashSet<String>,
     shutting_down: bool,
 }
 
 impl State {
+    /// Queue `jid` for a free slot: priority lanes behind the priority
+    /// lanes already waiting and ahead of everyone else, other lanes at the
+    /// back.
     fn push_waiting(&mut self, jid: &str) {
-        if !self.waiting.iter().any(|w| w == jid) {
+        if self.waiting.iter().any(|w| w == jid) {
+            return;
+        }
+        if self.priority.contains(jid) {
+            let at = self
+                .waiting
+                .iter()
+                .position(|w| !self.priority.contains(w))
+                .unwrap_or(self.waiting.len());
+            self.waiting.insert(at, jid.to_string());
+        } else {
             self.waiting.push_back(jid.to_string());
         }
+    }
+
+    /// A lane whose container finished its turn and only waits for input
+    /// (the longest-running one, so the choice is stable).
+    fn idle_lane(&self) -> Option<String> {
+        self.lanes
+            .iter()
+            .filter_map(|(jid, lane)| {
+                let active = lane.active.as_ref()?;
+                (active.idle_waiting && !active.closing && !active.is_task())
+                    .then_some((active.started, jid))
+            })
+            .min_by_key(|(started, _)| *started)
+            .map(|(_, jid)| jid.clone())
     }
 
     /// Drop idle lane state (per-user lanes would otherwise accumulate).
@@ -386,6 +416,7 @@ impl GroupQueue {
     /// task can start.
     pub fn enqueue_task(&self, chat_jid: &str, task_id: &str) -> EnqueueOutcome {
         let inner = &self.inner;
+        let mut make_room = None;
         let preempt = {
             let mut st = inner.lock();
             if st.shutting_down {
@@ -415,6 +446,11 @@ impl GroupQueue {
                     active = st.active_count,
                     "at concurrency limit, task queued"
                 );
+                // Urgent work does not wait for a container that is only
+                // sitting on its slot until its idle timeout.
+                if st.priority.contains(chat_jid) {
+                    make_room = st.idle_lane();
+                }
                 false
             } else {
                 inner.start_job(&mut st, chat_jid, RunKind::Task(task_id.to_string()));
@@ -427,6 +463,14 @@ impl GroupQueue {
                 task_id, "preempting idle container for task"
             );
             self.close_stdin(chat_jid);
+        }
+        if let Some(idle) = make_room {
+            debug!(
+                jid = chat_jid,
+                idle_jid = %idle,
+                "closing an idle container to free a slot for a priority lane"
+            );
+            self.close_stdin(&idle);
         }
         EnqueueOutcome::Queued
     }
@@ -468,6 +512,25 @@ impl GroupQueue {
             active.ipc_key = None;
         }
         key_ok
+    }
+
+    /// Mark `chat_jid` as a priority lane (or clear the mark). When every
+    /// slot is taken, a waiting priority lane gets the next free one ahead
+    /// of ordinary lanes; a running job is never interrupted, but a
+    /// container that only waits for input is asked to close when a task
+    /// arrives for a priority lane. A lane that
+    /// is already waiting moves to its new place right away.
+    pub fn set_priority(&self, chat_jid: &str, priority: bool) {
+        let mut st = self.inner.lock();
+        let changed = if priority {
+            st.priority.insert(chat_jid.to_string())
+        } else {
+            st.priority.remove(chat_jid)
+        };
+        if changed && st.waiting.iter().any(|w| w == chat_jid) {
+            st.waiting.retain(|w| w != chat_jid);
+            st.push_waiting(chat_jid);
+        }
     }
 
     /// The lane's container finished a turn and is waiting for IPC input.

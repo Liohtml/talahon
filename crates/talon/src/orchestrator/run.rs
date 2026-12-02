@@ -347,6 +347,7 @@ impl Orchestrator {
             llm: Some(endpoint),
             ephemeral: group.ephemeral_session,
             timezone: Some(self.config.timezone_name.clone()),
+            mcp_servers: merged.mcp_servers.clone(),
         };
         let spec = RunSpec::new(group.clone(), input).with_config(merged);
 

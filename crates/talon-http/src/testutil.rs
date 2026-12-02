@@ -38,6 +38,7 @@ pub(crate) struct FakeHost {
     pub registrations: Mutex<Vec<(String, bool)>>,
     pub unregistered: Mutex<Vec<String>>,
     pub cleared: Mutex<Vec<String>>,
+    pub prioritized: Mutex<Vec<String>>,
     pub notified: AtomicUsize,
     /// When true, `clear_session` only succeeds for registered JIDs.
     pub strict_clear: bool,
@@ -95,6 +96,9 @@ impl ChannelHost for FakeHost {
     }
     fn notify_tasks_changed(&self) {
         self.notified.fetch_add(1, Ordering::SeqCst);
+    }
+    fn prioritize_lane(&self, jid: &str) {
+        self.prioritized.lock().unwrap().push(jid.to_string());
     }
     fn queue_status(&self) -> QueueStatus {
         QueueStatus {

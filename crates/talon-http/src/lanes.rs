@@ -34,6 +34,8 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 
+use crate::specialist::Specialist;
+
 /// Session/IPC key prefix of a per-user lane
 /// (`copilot-u-<id prefix>-<hash>`, see [`UserId::session_key`]).
 pub const USER_SESSION_KEY_PREFIX: &str = "copilot-u-";
@@ -95,6 +97,21 @@ impl LaneIds {
     /// Whether `jid` is a per-user lane.
     pub fn is_user_lane(&self, jid: &str) -> bool {
         jid.len() > self.user_prefix.len() && jid.starts_with(&self.user_prefix)
+    }
+
+    /// JID of a specialist's investigation lane
+    /// (`<base>:investigate:<slug>`).
+    pub fn specialist_lane(&self, specialist: Specialist) -> String {
+        format!("{}:{}", self.investigate, specialist.slug())
+    }
+
+    /// Whether `jid` is the general investigation lane or a specialist's.
+    pub fn is_investigation_lane(&self, jid: &str) -> bool {
+        jid == self.investigate
+            || jid
+                .strip_prefix(self.investigate.as_str())
+                .and_then(|rest| rest.strip_prefix(':'))
+                .is_some_and(|slug| Specialist::ALL.iter().any(|s| s.slug() == slug))
     }
 
     /// The base lane and every `<base>:` sub-lane.
@@ -962,5 +979,16 @@ mod tests {
         assert!(!l.is_user_lane("http:copilot:u:"));
         assert!(!l.is_user_lane(INVESTIGATE_JID));
         assert_eq!(l.investigate, INVESTIGATE_JID);
+        // Specialist lanes hang below the investigation lane.
+        let phishing = l.specialist_lane(Specialist::Phishing);
+        assert_eq!(phishing, "http:copilot:investigate:phishing");
+        assert!(l.owns(&phishing));
+        assert!(!l.is_user_lane(&phishing));
+        assert!(l.is_investigation_lane(INVESTIGATE_JID));
+        assert!(l.is_investigation_lane(&phishing));
+        assert!(!l.is_investigation_lane("http:copilot:investigate:other"));
+        assert!(!l.is_investigation_lane("http:copilot:investigatephishing"));
+        assert!(!l.is_investigation_lane("http:copilot"));
+        assert!(!l.is_investigation_lane("http:copilot:u:investigate"));
     }
 }

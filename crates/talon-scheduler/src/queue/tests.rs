@@ -457,6 +457,103 @@ async fn drains_waiting_groups_when_active_slots_free_up() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_priority_lane_gets_the_next_free_slot() {
+    let dir = tempfile::tempdir().unwrap();
+    let gates = Gates::default();
+    let events = Events::default();
+    let q = gated_queue(dir.path(), 1, &gates, &events);
+    q.set_priority(G3, true);
+
+    q.enqueue_message_check(G1);
+    settle().await;
+    // G2 waits first, the priority lane G3 arrives later.
+    q.enqueue_task(G2, "ordinary");
+    q.enqueue_task(G3, "urgent");
+    settle().await;
+    assert_eq!(events.all(), vec![format!("msg:{G1}")]);
+    assert_eq!(q.snapshot().waiting, vec![G3.to_string(), G2.to_string()]);
+
+    // The running job is not interrupted; the free slot goes to G3.
+    gates.release(0);
+    settle().await;
+    assert_eq!(
+        events.all(),
+        vec![format!("msg:{G1}"), format!("task:{G3}:urgent")]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn priority_can_be_set_and_cleared_while_a_lane_waits() {
+    let dir = tempfile::tempdir().unwrap();
+    let gates = Gates::default();
+    let events = Events::default();
+    let q = gated_queue(dir.path(), 1, &gates, &events);
+
+    q.enqueue_message_check(G1);
+    settle().await;
+    q.enqueue_task(G2, "a");
+    q.enqueue_task(G3, "b");
+    assert_eq!(q.snapshot().waiting, vec![G2.to_string(), G3.to_string()]);
+    q.set_priority(G3, true);
+    assert_eq!(q.snapshot().waiting, vec![G3.to_string(), G2.to_string()]);
+    q.set_priority(G3, false);
+    assert_eq!(q.snapshot().waiting, vec![G2.to_string(), G3.to_string()]);
+
+    gates.release(0);
+    gates.release(1);
+    gates.release(2);
+    settle().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_priority_task_closes_an_idle_container_to_get_a_slot() {
+    let dir = tempfile::tempdir().unwrap();
+    let gates = Gates::default();
+    let events = Events::default();
+    let q = gated_queue(dir.path(), 1, &gates, &events);
+    q.set_priority(G3, true);
+
+    // G1's container answered and now only waits for input.
+    q.enqueue_message_check(G1);
+    settle().await;
+    q.register_process(G1, FakeContainer::new("container-1"), IPC_KEY);
+    q.notify_idle(G1);
+
+    // An ordinary lane waits for the idle timeout like before.
+    q.enqueue_task(G2, "ordinary");
+    assert!(!take_close(dir.path()));
+    // A priority lane asks the idle container to close.
+    q.enqueue_task(G3, "urgent");
+    assert!(take_close(dir.path()));
+
+    gates.release(0);
+    settle().await;
+    assert_eq!(
+        events.all(),
+        vec![format!("msg:{G1}"), format!("task:{G3}:urgent")]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_priority_task_leaves_a_busy_container_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let gates = Gates::default();
+    let events = Events::default();
+    let q = gated_queue(dir.path(), 1, &gates, &events);
+    q.set_priority(G3, true);
+
+    q.enqueue_message_check(G1);
+    settle().await;
+    q.register_process(G1, FakeContainer::new("container-1"), IPC_KEY);
+
+    q.enqueue_task(G3, "urgent");
+    assert!(!take_close(dir.path()), "a running turn is not interrupted");
+
+    gates.release(0);
+    settle().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn rejects_duplicate_enqueue_of_a_currently_running_task() {
     let dir = tempfile::tempdir().unwrap();
     let gates = Gates::default();

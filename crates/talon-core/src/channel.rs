@@ -98,6 +98,11 @@ pub trait ChannelHost: Send + Sync {
     /// API); wake the scheduler.
     fn notify_tasks_changed(&self);
 
+    /// Let a lane wait ahead of ordinary lanes when every container slot
+    /// is taken (urgent work such as ransomware investigations). Running
+    /// jobs are never interrupted. The default does nothing.
+    fn prioritize_lane(&self, _jid: &str) {}
+
     /// Live queue / container status for observability endpoints.
     fn queue_status(&self) -> QueueStatus {
         QueueStatus::default()

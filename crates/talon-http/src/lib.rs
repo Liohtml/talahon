@@ -71,6 +71,7 @@ pub mod lanes;
 mod metrics;
 pub mod palace;
 pub mod server;
+pub mod specialist;
 mod sse;
 pub mod store;
 pub mod validate;
@@ -89,4 +90,5 @@ pub use palace::{
     CommandPalaceRunner, DisabledPalaceRunner, PalaceError, PalaceRunner, ScriptPalaceRunner,
 };
 pub use server::{HttpDeps, HttpState, router};
+pub use specialist::Specialist;
 pub use store::HttpStore;

@@ -241,7 +241,8 @@ async fn execute_inner(
     let mut tools: Vec<Arc<dyn Tool>> = builtin_tools(&builtin_options(input, &timezone));
     tools.extend(intel_tools(&paths.reports()));
     let reserved: Vec<String> = tools.iter().map(|t| t.spec().name).collect();
-    let mcp_config = mcp::load_mcp_config(&paths.mcp_config);
+    let mcp_config =
+        mcp::restrict_servers(mcp::load_mcp_config(&paths.mcp_config), &input.mcp_servers);
     let mcp = mcp::start_mcp(mcp_config, config.mcp_socket_dir.as_deref(), reserved).await;
     if let Some(m) = &mcp.manager {
         tools.extend(m.tools());

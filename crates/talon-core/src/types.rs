@@ -185,6 +185,10 @@ pub struct ContainerConfig {
     /// Docker `--network` value. Defaults to the runtime default bridge.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network: Option<String>,
+    /// MCP servers (names from the group's `.mcp.json`) whose tools the
+    /// agent of this lane is given. Empty: every configured server.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp_servers: Vec<String>,
 }
 
 // ---------------------------------------------------------------------------

@@ -254,9 +254,10 @@ pub(crate) fn read_evals(group_dir: &Path, alert_id: &str) -> io::Result<Vec<Val
 pub(crate) struct EvalSources {
     /// `<data_dir>/sessions` (operator-controlled; may be a symlink).
     pub sessions_dir: std::path::PathBuf,
-    /// Session key of the investigation lane (its state directory below
-    /// `sessions_dir`; never followed if it is a symlink).
-    pub lane_key: String,
+    /// Session keys of the investigation lanes, the general one first
+    /// (their state directories below `sessions_dir`; never followed if
+    /// one is a symlink).
+    pub lane_keys: Vec<String>,
     /// The legacy shared group directory, read in addition when the
     /// operator enabled `COPILOT_EVALS_LEGACY_GROUP_DIR`.
     pub legacy_group_dir: Option<std::path::PathBuf>,
@@ -265,9 +266,9 @@ pub(crate) struct EvalSources {
 /// Eval records for `alert_id`, newest job id first, at most
 /// [`MAX_EVALS`].
 ///
-/// The primary source is the investigation lane's private
-/// `<sessions_dir>/<lane_key>/evals/`: a symlinked lane directory or
-/// `evals/` is an error. With a legacy group directory configured, records
+/// The primary sources are the investigation lanes' private
+/// `<sessions_dir>/<lane_key>/evals/` directories (the general lane and
+/// the specialists): a symlinked lane directory or `evals/` is an error. With a legacy group directory configured, records
 /// found there are merged in (a file name present in both places is taken
 /// from the lane-private copy); a problem with the legacy directory is
 /// logged and that source skipped, so it cannot take the endpoint down.
@@ -275,17 +276,39 @@ pub(crate) fn read_investigation_evals(
     sources: &EvalSources,
     alert_id: &str,
 ) -> io::Result<Vec<Value>> {
-    if !is_valid_group_folder(&sources.lane_key) {
-        return Err(io::Error::other(format!(
-            "invalid investigation lane key {:?}",
-            sources.lane_key
-        )));
+    let mut evals: Vec<(String, Value)> = Vec::new();
+    for lane_key in &sources.lane_keys {
+        if !is_valid_group_folder(lane_key) {
+            return Err(io::Error::other(format!(
+                "invalid investigation lane key {lane_key:?}"
+            )));
+        }
+        let found = read_evals_below(
+            &sources.sessions_dir,
+            &[lane_key.as_str(), EVALS_DIR],
+            alert_id,
+        );
+        // A problem with the general lane's directory is an error, as
+        // before. A specialist's directory is only skipped: one lane must
+        // not be able to take the endpoint down for every alert.
+        let found = match found {
+            Ok(found) => found,
+            Err(e) if evals_from_general_lane(sources, lane_key) => return Err(e),
+            Err(e) => {
+                tracing::warn!(lane = %lane_key, err = %e, "skipping a specialist lane's evals directory");
+                continue;
+            }
+        };
+        for (name, value) in found {
+            if !evals.iter().any(|(n, _)| *n == name) {
+                evals.push((name, value));
+            }
+        }
     }
-    let mut evals = read_evals_below(
-        &sources.sessions_dir,
-        &[sources.lane_key.as_str(), EVALS_DIR],
-        alert_id,
-    )?;
+    if sources.lane_keys.len() > 1 {
+        evals.sort_by(|a, b| b.0.cmp(&a.0));
+        evals.truncate(MAX_EVALS);
+    }
     if let Some(group_dir) = &sources.legacy_group_dir {
         match read_evals_below(group_dir, &[EVALS_DIR], alert_id) {
             Ok(legacy) if !legacy.is_empty() => {
@@ -308,6 +331,11 @@ pub(crate) fn read_investigation_evals(
         }
     }
     Ok(evals.into_iter().map(|(_, v)| v).collect())
+}
+
+/// Whether `lane_key` is the first (general) investigation lane.
+fn evals_from_general_lane(sources: &EvalSources, lane_key: &str) -> bool {
+    sources.lane_keys.first().is_some_and(|k| k == lane_key)
 }
 
 /// One entry of `GET /templates`.
@@ -564,7 +592,7 @@ mod tests {
         fn sources(&self, legacy: bool) -> EvalSources {
             EvalSources {
                 sessions_dir: self.sessions.clone(),
-                lane_key: LANE.to_string(),
+                lane_keys: vec![LANE.to_string()],
                 legacy_group_dir: legacy.then(|| self.group.clone()),
             }
         }
@@ -607,7 +635,7 @@ mod tests {
         for sessions in [tmp.path().join("nope"), tmp.path().to_path_buf()] {
             let sources = EvalSources {
                 sessions_dir: sessions,
-                lane_key: LANE.to_string(),
+                lane_keys: vec![LANE.to_string()],
                 legacy_group_dir: None,
             };
             assert!(read_investigation_evals(&sources, "1").unwrap().is_empty());
@@ -615,7 +643,7 @@ mod tests {
         fs::create_dir_all(tmp.path().join(LANE)).unwrap();
         let sources = EvalSources {
             sessions_dir: tmp.path().to_path_buf(),
-            lane_key: LANE.to_string(),
+            lane_keys: vec![LANE.to_string()],
             legacy_group_dir: None,
         };
         assert!(read_investigation_evals(&sources, "1").unwrap().is_empty());
@@ -681,7 +709,7 @@ mod tests {
         std::os::unix::fs::symlink(real.path(), &sessions).unwrap();
         let sources = EvalSources {
             sessions_dir: sessions,
-            lane_key: LANE.to_string(),
+            lane_keys: vec![LANE.to_string()],
             legacy_group_dir: None,
         };
         assert_eq!(read_investigation_evals(&sources, "3").unwrap().len(), 1);
@@ -692,7 +720,7 @@ mod tests {
         let l = Layout::new();
         for key in ["", "..", "a/b", "../copilot", "-x"] {
             let mut sources = l.sources(false);
-            sources.lane_key = key.to_string();
+            sources.lane_keys = vec![key.to_string()];
             assert!(read_investigation_evals(&sources, "1").is_err(), "{key:?}");
         }
     }

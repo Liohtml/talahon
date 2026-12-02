@@ -15,6 +15,7 @@ use crate::channel::HttpChannel;
 use crate::investigate::{DIGEST_TASK_ID, WEBHOOK_JID};
 use crate::lanes::{UserId, lane_jid_for_user};
 use crate::palace::PalaceError;
+use crate::specialist::Specialist;
 use crate::testutil::*;
 
 const COPILOT_JID: &str = "http:copilot";
@@ -569,18 +570,23 @@ async fn reset_all_enumerates_every_user_lane() {
         .send(authed("POST", "/session/reset", Some(r#"{"scope":"all"}"#)))
         .await;
     let v = body_json(res).await;
-    assert_eq!(v["cleared"], 4);
+    // Chat, the general investigation lane, the specialists, both users.
+    assert_eq!(v["cleared"], 4 + Specialist::ALL.len());
     let mut cleared = h.host.cleared();
     cleared.sort();
-    assert_eq!(
-        cleared,
-        vec![
-            COPILOT_JID.to_string(),
-            INVESTIGATE_JID.to_string(),
-            lane_jid_for_user("1"),
-            lane_jid_for_user("2"),
-        ]
+    let mut expected = vec![
+        COPILOT_JID.to_string(),
+        INVESTIGATE_JID.to_string(),
+        lane_jid_for_user("1"),
+        lane_jid_for_user("2"),
+    ];
+    expected.extend(
+        Specialist::ALL
+            .iter()
+            .map(|sp| format!("{INVESTIGATE_JID}:{}", sp.slug())),
     );
+    expected.sort();
+    assert_eq!(cleared, expected);
 }
 
 #[tokio::test]
@@ -606,7 +612,10 @@ async fn reset_reports_only_lanes_that_were_cleared() {
             Some(r#"{"scope":"investigate"}"#),
         ))
         .await;
-    assert_eq!(body_json(res).await["lanes"], json!([INVESTIGATE_JID]));
+    // Every registered investigation lane is reported, the general first.
+    let lanes = body_json(res).await["lanes"].clone();
+    assert_eq!(lanes[0], INVESTIGATE_JID);
+    assert_eq!(lanes.as_array().unwrap().len(), 1 + Specialist::ALL.len());
 }
 
 #[tokio::test]
@@ -871,6 +880,196 @@ async fn investigate_queues_a_once_task_and_records_the_job() {
     assert_eq!(e.target.as_deref(), Some(job.as_str()));
     // The chat message loop is not used for investigations.
     assert!(h.host.messages().is_empty());
+}
+
+// ---- specialist lanes ---------------------------------------------------
+
+async fn investigate_with(h: &Harness, body: &str) -> (Value, talon_core::types::ScheduledTask) {
+    let res = h.send(authed("POST", "/investigate", Some(body))).await;
+    assert_eq!(res.status(), StatusCode::ACCEPTED, "{body}");
+    let v = body_json(res).await;
+    let task = h.store.tasks.lock().unwrap().last().unwrap().clone();
+    (v, task)
+}
+
+#[tokio::test]
+async fn specialist_lanes_are_registered_next_to_the_general_one() {
+    let h = connected_harness().await;
+    let general = h.host.group(INVESTIGATE_JID).unwrap();
+    assert!(
+        general
+            .container_config
+            .as_ref()
+            .unwrap()
+            .mcp_servers
+            .is_empty()
+    );
+
+    for sp in Specialist::ALL {
+        let jid = format!("{INVESTIGATE_JID}:{}", sp.slug());
+        assert!(h.host.registrations().contains(&(jid.clone(), true)));
+        let lane = h.host.group(&jid).unwrap();
+        let key = format!("copilot-investigate-{}", sp.slug());
+        assert_eq!(lane.session_key.as_deref(), Some(key.as_str()));
+        assert_eq!(lane.ipc_key.as_deref(), Some(key.as_str()));
+        assert!(talon_core::paths::is_valid_group_folder(&key));
+        assert_eq!(lane.folder, general.folder);
+        assert!(lane.ephemeral_session);
+        assert!(!lane.trusted_session_commands);
+        let cfg = lane.container_config.as_ref().unwrap();
+        assert_eq!(cfg.mcp_servers, sp.default_mcp_servers());
+        assert_eq!(
+            cfg.additional_mounts,
+            general.container_config.as_ref().unwrap().additional_mounts
+        );
+    }
+    // Only ransomware jumps the queue.
+    assert_eq!(
+        *h.host.prioritized.lock().unwrap(),
+        vec![format!("{INVESTIGATE_JID}:ransomware")]
+    );
+}
+
+#[tokio::test]
+async fn an_alert_without_a_category_stays_on_the_general_lane() {
+    let h = connected_harness().await;
+    for body in [
+        r#"{"alert_id":1,"customer_code":"acme"}"#,
+        r#"{"alert_id":2,"customer_code":"acme","category":"Allgemein"}"#,
+        r#"{"alert_id":3,"customer_code":"acme","category":null,"alert_name":"Suspicious logon"}"#,
+        r#"{"alert_id":4,"customer_code":"acme","alert_name":"Mail flagged [Phishing]"}"#,
+    ] {
+        let (v, task) = investigate_with(&h, body).await;
+        assert_eq!(v["specialist"], Value::Null, "{body}");
+        assert_eq!(task.chat_jid, INVESTIGATE_JID, "{body}");
+        assert!(!task.prompt.contains("Specialist lane"), "{body}");
+    }
+}
+
+#[tokio::test]
+async fn a_category_routes_the_alert_to_its_specialist() {
+    let h = connected_harness().await;
+    let cases = [
+        (
+            r#"{"alert_id":1,"customer_code":"acme","category":"phishing"}"#,
+            "phishing",
+        ),
+        (
+            r#"{"alert_id":2,"customer_code":"acme","alert_name":"[Ransomware] Shadow copies deleted"}"#,
+            "ransomware",
+        ),
+        (
+            r#"{"alert_id":3,"customer_code":"acme","category":"Identität / AD"}"#,
+            "identity",
+        ),
+        // An explicit category wins over the title.
+        (
+            r#"{"alert_id":4,"customer_code":"acme","category":"network","alert_name":"[Phishing] x"}"#,
+            "network",
+        ),
+    ];
+    for (body, slug) in cases {
+        let (v, task) = investigate_with(&h, body).await;
+        assert_eq!(v["specialist"], slug, "{body}");
+        assert_eq!(task.chat_jid, format!("{INVESTIGATE_JID}:{slug}"));
+        assert_eq!(task.group_folder, "copilot");
+        assert!(task.prompt.contains(&format!(
+            "read /workspace/group/specialists/{slug}.md if it exists"
+        )));
+        // The title itself never reaches the prompt.
+        assert!(!task.prompt.contains("Shadow copies"));
+    }
+    let ev = h.audit.snapshot();
+    assert!(
+        ev.iter()
+            .any(|e| e.kind == "http.investigate" && e.details["specialist"] == "ransomware")
+    );
+}
+
+#[tokio::test]
+async fn a_switched_off_specialist_falls_back_to_the_general_lane() {
+    let h = Harness::with_config(|c| c.specialists = vec![Specialist::Ransomware]);
+    h.state.register_base_lanes().await;
+    // The lane still exists (work queued earlier must be able to run);
+    // nothing new is routed to it.
+    assert!(h.host.group("http:copilot:investigate:phishing").is_some());
+    assert!(
+        h.host
+            .group("http:copilot:investigate:ransomware")
+            .is_some()
+    );
+
+    let (v, task) = investigate_with(
+        &h,
+        r#"{"alert_id":1,"customer_code":"acme","category":"phishing"}"#,
+    )
+    .await;
+    assert_eq!(v["specialist"], Value::Null);
+    assert_eq!(task.chat_jid, INVESTIGATE_JID);
+    assert!(!task.prompt.contains("Specialist lane"));
+
+    let (v, task) = investigate_with(
+        &h,
+        r#"{"alert_id":2,"customer_code":"acme","category":"ransomware"}"#,
+    )
+    .await;
+    assert_eq!(v["specialist"], "ransomware");
+    assert_eq!(task.chat_jid, "http:copilot:investigate:ransomware");
+}
+
+#[tokio::test]
+async fn category_fields_must_be_strings() {
+    let h = connected_harness().await;
+    for body in [
+        r#"{"alert_id":1,"customer_code":"acme","category":7}"#,
+        r#"{"alert_id":1,"customer_code":"acme","alert_name":["[Phishing]"]}"#,
+    ] {
+        let res = h.send(authed("POST", "/investigate", Some(body))).await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST, "{body}");
+    }
+    assert!(h.store.tasks.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn resetting_investigations_covers_the_specialist_lanes() {
+    let h = connected_harness().await;
+    let res = h
+        .send(authed(
+            "POST",
+            "/session/reset",
+            Some(r#"{"scope":"investigate"}"#),
+        ))
+        .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let cleared = h.host.cleared();
+    assert_eq!(cleared.len(), 1 + Specialist::ALL.len());
+    assert_eq!(cleared[0], INVESTIGATE_JID);
+    assert!(cleared.contains(&"http:copilot:investigate:network".to_string()));
+}
+
+#[tokio::test]
+async fn evals_are_served_from_every_investigation_lane() {
+    let h = connected_harness().await;
+    let sessions = h.root().join("data").join("sessions");
+    for (lane, file, src) in [
+        ("copilot-investigate", "9-job-1.json", "general"),
+        ("copilot-investigate-phishing", "9-job-2.json", "phishing"),
+    ] {
+        let dir = sessions.join(lane).join("evals");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(file), format!(r#"{{"src":"{src}"}}"#)).unwrap();
+    }
+    let res = h.send(authed("GET", "/evals/9", None)).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let v = body_json(res).await;
+    let srcs: Vec<&str> = v["evals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["src"].as_str().unwrap())
+        .collect();
+    // Newest job id first, across lanes.
+    assert_eq!(srcs, vec!["phishing", "general"]);
 }
 
 #[tokio::test]
