@@ -3,7 +3,8 @@
 //! A *lane* is a chat JID. At most one job (a message run or a scheduled
 //! task) runs per lane, and at most [`QueueConfig::max_concurrent`] jobs run
 //! in total. Lanes that cannot start because the limit is reached wait in a
-//! FIFO list. When a job finishes, the lane's own pending work runs next —
+//! FIFO list; lanes marked with [`GroupQueue::set_priority`] wait ahead of
+//! the others. When a job finishes, the lane's own pending work runs next —
 //! tasks before messages, because messages are re-discovered from the
 //! database but queued tasks are not; after a task, though, pending
 //! messages go first, so a backlog of tasks cannot keep a chat waiting —
@@ -17,7 +18,7 @@
 //! an `.await`, and it lets [`GroupQueue::status`] stay synchronous for
 //! `ChannelHost::queue_status`.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -265,12 +266,27 @@ struct State {
     lanes: HashMap<String, Lane>,
     active_count: usize,
     waiting: VecDeque<String>,
+    /// Lanes that go ahead of ordinary lanes when waiting for a slot.
+    priority: HashSet<String>,
     shutting_down: bool,
 }
 
 impl State {
+    /// Queue `jid` for a free slot: priority lanes behind the priority
+    /// lanes already waiting and ahead of everyone else, other lanes at the
+    /// back.
     fn push_waiting(&mut self, jid: &str) {
-        if !self.waiting.iter().any(|w| w == jid) {
+        if self.waiting.iter().any(|w| w == jid) {
+            return;
+        }
+        if self.priority.contains(jid) {
+            let at = self
+                .waiting
+                .iter()
+                .position(|w| !self.priority.contains(w))
+                .unwrap_or(self.waiting.len());
+            self.waiting.insert(at, jid.to_string());
+        } else {
             self.waiting.push_back(jid.to_string());
         }
     }
@@ -468,6 +484,23 @@ impl GroupQueue {
             active.ipc_key = None;
         }
         key_ok
+    }
+
+    /// Mark `chat_jid` as a priority lane (or clear the mark). When every
+    /// slot is taken, a waiting priority lane gets the next free one ahead
+    /// of ordinary lanes; a running job is never interrupted. A lane that
+    /// is already waiting moves to its new place right away.
+    pub fn set_priority(&self, chat_jid: &str, priority: bool) {
+        let mut st = self.inner.lock();
+        let changed = if priority {
+            st.priority.insert(chat_jid.to_string())
+        } else {
+            st.priority.remove(chat_jid)
+        };
+        if changed && st.waiting.iter().any(|w| w == chat_jid) {
+            st.waiting.retain(|w| w != chat_jid);
+            st.push_waiting(chat_jid);
+        }
     }
 
     /// The lane's container finished a turn and is waiting for IPC input.

@@ -48,6 +48,7 @@ use crate::palace::{
     DisabledPalaceRunner, PalaceError, PalaceRunner, ScriptPalaceRunner, add_lesson_request,
     forget_request, search_request,
 };
+use crate::specialist::{MAX_LABEL_BYTES, Specialist};
 use crate::sse::{WriterGuard, WriterStream};
 use crate::store::{HttpStore, run_blocking};
 use crate::validate::{
@@ -267,8 +268,34 @@ impl HttpState {
             ephemeral_session: true,
             ..group
         };
-        s.register_lane(&s.lanes.investigate, investigate, true)
+        s.register_lane(&s.lanes.investigate, investigate.clone(), true)
             .await;
+        // Specialists: the investigation lane again, each with its own
+        // session (and so its own queue, state directory and reports) and
+        // a tool selection of its own.
+        for sp in s.config.specialists.iter().copied() {
+            let key = crate::config::specialist_session_key(sp);
+            let mut container_config = investigate.container_config.clone().unwrap_or_default();
+            container_config.mcp_servers = s.config.specialist_mcp_servers(sp);
+            let lane = RegisteredGroup {
+                name: sp.lane_name().to_string(),
+                session_key: Some(key.clone()),
+                ipc_key: Some(key),
+                container_config: Some(container_config),
+                ..investigate.clone()
+            };
+            let jid = s.lanes.specialist_lane(sp);
+            s.register_lane(&jid, lane, true).await;
+            if sp.is_urgent() {
+                s.host.prioritize_lane(&jid);
+            }
+        }
+    }
+
+    /// JIDs of every investigation lane: the general one, then the enabled
+    /// specialists.
+    pub fn investigation_lane_jids(&self) -> Vec<String> {
+        self.0.investigation_lane_jids()
     }
 
     /// Set the template per-user lanes are cloned from (normally captured by
@@ -382,6 +409,17 @@ impl Shared {
                 }
                 Some((group.session_key?, user.to_string()))
             })
+            .collect()
+    }
+
+    pub(crate) fn investigation_lane_jids(&self) -> Vec<String> {
+        std::iter::once(self.lanes.investigate.clone())
+            .chain(
+                self.config
+                    .specialists
+                    .iter()
+                    .map(|sp| self.lanes.specialist_lane(*sp)),
+            )
             .collect()
     }
 
@@ -938,11 +976,12 @@ async fn session_reset(
     // back to the shared anonymous lane.
     let targets: Vec<String> = match scope {
         "all" => {
-            let mut t = vec![s.lanes.base.clone(), s.lanes.investigate.clone()];
+            let mut t = vec![s.lanes.base.clone()];
+            t.extend(s.investigation_lane_jids());
             t.extend(s.user_lane_jids());
             t
         }
-        "investigate" => vec![s.lanes.investigate.clone()],
+        "investigate" => s.investigation_lane_jids(),
         "chat" => vec![
             user_id
                 .as_ref()
@@ -1007,11 +1046,22 @@ fn parse_investigation_request(obj: &Map<String, Value>) -> Result<Investigation
             ));
         }
     };
+    // The category only chooses a lane. A label nobody recognises is not
+    // an error: the general lane takes everything else.
+    let label = |key: &str| match optional_str(obj, key) {
+        Ok(v) => Ok(v.filter(|v| v.len() <= MAX_LABEL_BYTES)),
+        Err(()) => Err(ApiError::bad_request(format!("{key} must be a string"))),
+    };
+    let specialist = match label("category")? {
+        Some(category) => Specialist::from_label(category),
+        None => label("alert_name")?.and_then(Specialist::from_alert_title),
+    };
     Ok(InvestigationRequest {
         alert_id,
         customer_code,
         triggered_by,
         template_override,
+        specialist,
     })
 }
 
@@ -1096,12 +1146,20 @@ async fn investigate_handler(
         }
     }
 
+    // A specialist the operator switched off falls back to the general lane.
+    let mut req = req;
+    req.specialist = req.specialist.filter(|sp| s.config.specialist_enabled(*sp));
+    let specialist = req.specialist;
+    let lane = specialist.map_or_else(
+        || s.lanes.investigate.clone(),
+        |sp| s.lanes.specialist_lane(sp),
+    );
     let id = job_id(req.alert_id, s.next_job_millis(now));
     let prompt = investigation_prompt(&req, &id);
     let task = investigation_task(
         &id,
         &s.config.group_folder,
-        &s.lanes.investigate,
+        &lane,
         prompt,
         s.config.timezone,
         now,
@@ -1133,6 +1191,7 @@ async fn investigate_handler(
             "customer_code": req.customer_code,
             "triggered_by": req.triggered_by,
             "template_override": req.template_override,
+            "specialist": specialist.map(Specialist::slug),
         }),
     );
     tracing::info!(
@@ -1141,6 +1200,7 @@ async fn investigate_handler(
         job_id = %id,
         triggered_by = %req.triggered_by,
         template_override = ?req.template_override,
+        specialist = specialist.map_or("general", Specialist::slug),
         "HTTP channel: investigation queued"
     );
     Ok((
@@ -1149,6 +1209,7 @@ async fn investigate_handler(
             "job_id": id,
             "status": investigate::STATUS_QUEUED,
             "template_override": req.template_override,
+            "specialist": specialist.map(Specialist::slug),
             "deduplicated": false,
         })),
     )
@@ -1216,7 +1277,7 @@ async fn evals(State(st): State<HttpState>, Path(alert_id): Path<String>) -> Api
     let config = &st.0.config;
     let sources = files::EvalSources {
         sessions_dir: config.sessions_dir(),
-        lane_key: config.investigation_session_key().to_string(),
+        lane_keys: config.investigation_session_keys(),
         legacy_group_dir: config.evals_legacy_group_dir.then(|| config.group_dir()),
     };
     let evals =

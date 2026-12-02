@@ -16,6 +16,7 @@ use talon_core::types::{ContextMode, ScheduleType, ScheduledTask, TaskStatus};
 use talon_core::{Error, Result};
 use talon_db::Investigation;
 
+use crate::specialist::Specialist;
 use crate::store::HttpStore;
 
 /// Id of the seeded 15-minute alert digest task.
@@ -42,6 +43,8 @@ pub struct InvestigationRequest {
     pub triggered_by: String,
     /// Template filename forced by the caller.
     pub template_override: Option<String>,
+    /// Specialist the caller's category names (`None`: the general lane).
+    pub specialist: Option<Specialist>,
 }
 
 /// `copilot-inv-<alert_id>-<millis>`
@@ -139,6 +142,14 @@ pub fn investigation_prompt(req: &InvestigationRequest, job_id: &str) -> String 
         .as_deref()
         .map(|t| format!("\n- template_override: {t}"))
         .unwrap_or_default();
+    let specialist_note = req
+        .specialist
+        .map(|s| {
+            format!(
+                "\n\nSpecialist lane: you are the SOC's {s} specialist and this alert was routed to you as a {s} case. Before Step 2, read /workspace/group/specialists/{s}.md if it exists and apply its focus, checks and priorities on top of AGENT.md; where the two disagree on the investigation workflow or the write-back steps, AGENT.md and the steps below win. If the evidence shows the alert is not a {s} case, say so in the report and investigate it as a general alert. Add \"specialist\": \"{s}\" to the eval JSON."
+            )
+        })
+        .unwrap_or_default();
     let step_override_instruction = req
         .template_override
         .as_deref()
@@ -156,7 +167,7 @@ Alert to investigate:
 - alert_id: {alert_id}
 - customer_code: {customer_code}
 - job_id: {job_id}
-- triggered_by: {triggered_by}{override_line}
+- triggered_by: {triggered_by}{override_line}{specialist_note}
 
 Steps:
 1. Skip Step 0 deduplication — Talahon already deduplicated this request and assigned the job id. Register the job in CoPilot and mark it running, in this order:
@@ -365,6 +376,7 @@ mod tests {
 
     fn req(template: Option<&str>) -> InvestigationRequest {
         InvestigationRequest {
+            specialist: None,
             alert_id: 1234,
             customer_code: "acme".into(),
             triggered_by: "webhook".into(),

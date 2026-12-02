@@ -110,6 +110,10 @@ impl ChannelHost for Orchestrator {
         self.wake_scheduler();
     }
 
+    fn prioritize_lane(&self, jid: &str) {
+        self.queue.set_priority(jid, true);
+    }
+
     fn queue_status(&self) -> QueueStatus {
         self.queue.status()
     }

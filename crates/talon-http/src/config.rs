@@ -25,16 +25,20 @@
 //! | `TALAHON_PALACE_HOST_EXEC` | unset | `unsafe` runs `mempalace/palace-call.sh` **on the host** when no palace runner is supplied. DANGEROUS: agents can write `mempalace-data/`, so this allows host code execution (MYTH-01) |
 //! | `COPILOT_HTTP_MAX_USER_LANES` | `256` | Cap on in-memory per-user lanes |
 //! | `COPILOT_HTTP_MAX_STREAMS` | `256` | Cap on concurrently open SSE streams |
+//! | `COPILOT_SPECIALISTS` | `all` | Specialist investigation lanes that exist besides the general one: `all`, `off`, or a comma-separated list of `phishing`, `malware`, `ransomware`, `identity`, `network` |
+//! | `COPILOT_SPECIALIST_<NAME>_MCP_SERVERS` | built-in list | MCP servers (names from `.mcp.json`) the specialist `<NAME>` is given, comma-separated; `*` gives it every server |
 //! | `COPILOT_EVALS_LEGACY_GROUP_DIR` | `false` | Migration only: `GET /evals` also reads the old `groups/<folder>/evals/`, which every CoPilot lane can write (forgeable records, N-2) |
 //!
-//! Eval records are served from the investigation lane's private state
-//! directory, `<data_dir>/sessions/copilot-investigate/evals/` (the
-//! container's `/home/agent/.talon/evals/`), which no other lane can reach.
+//! Eval records are served from the investigation lanes' private state
+//! directories, `<data_dir>/sessions/copilot-investigate[-<specialist>]/evals/`
+//! (the container's `/home/agent/.talon/evals/`), which no other lane can
+//! reach.
 //!
 //! `/palace/*` is disabled (503) unless the host supplies a palace runner
 //! (see [`crate::HttpDeps::with_palace`]) or the operator opts into host
 //! execution with `TALAHON_PALACE_HOST_EXEC=unsafe`.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
@@ -49,6 +53,82 @@ use talon_core::{Error, Result};
 use crate::files::EVALS_DIR;
 use crate::lanes::INVESTIGATE_SESSION_KEY;
 use crate::palace::{HOST_EXEC_ENV, HOST_EXEC_UNSAFE};
+use crate::specialist::Specialist;
+
+/// `COPILOT_SPECIALISTS`: which specialist lanes exist.
+pub const SPECIALISTS_ENV: &str = "COPILOT_SPECIALISTS";
+/// Most MCP server names accepted in one specialist list.
+const MAX_SPECIALIST_MCP_SERVERS: usize = 64;
+
+/// Session / IPC key of a specialist's investigation lane
+/// (`copilot-investigate-<slug>`).
+pub fn specialist_session_key(specialist: Specialist) -> String {
+    format!("{INVESTIGATE_SESSION_KEY}-{}", specialist.slug())
+}
+
+/// `COPILOT_SPECIALIST_<NAME>_MCP_SERVERS` for `specialist`.
+pub fn specialist_mcp_env(specialist: Specialist) -> String {
+    format!(
+        "COPILOT_SPECIALIST_{}_MCP_SERVERS",
+        specialist.slug().to_ascii_uppercase()
+    )
+}
+
+/// Parse `COPILOT_SPECIALISTS`: `all`, `off` (also `none`, `false`, `0` or
+/// empty) or a comma-separated list of specialist names.
+fn parse_specialists(value: &str) -> Result<Vec<Specialist>> {
+    let value = value.trim();
+    match value.to_ascii_lowercase().as_str() {
+        "all" | "on" | "true" | "1" => return Ok(Specialist::ALL.to_vec()),
+        "" | "off" | "none" | "false" | "0" => return Ok(Vec::new()),
+        _ => {}
+    }
+    let mut out = Vec::new();
+    for name in value.split(',').map(str::trim).filter(|n| !n.is_empty()) {
+        let s = Specialist::from_label(name).ok_or_else(|| {
+            Error::Config(format!(
+                "{SPECIALISTS_ENV}: {name:?} is not a specialist (phishing, malware, ransomware, identity, network)"
+            ))
+        })?;
+        if !out.contains(&s) {
+            out.push(s);
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+/// Parse a specialist's MCP server list. `*` means every server (an empty
+/// list); names are `[A-Za-z0-9_-]{1,64}`.
+fn parse_mcp_servers(key: &str, value: &str) -> Result<Vec<String>> {
+    if value.trim() == "*" {
+        return Ok(Vec::new());
+    }
+    let mut out: Vec<String> = Vec::new();
+    for name in value.split(',').map(str::trim).filter(|n| !n.is_empty()) {
+        let valid = name.len() <= 64
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+        if !valid {
+            return Err(Error::Config(format!(
+                "{key}: {name:?} is not an MCP server name"
+            )));
+        }
+        if !out.iter().any(|n| n == name) {
+            out.push(name.to_string());
+        }
+    }
+    if out.is_empty() {
+        return Err(Error::Config(format!(
+            "{key} names no MCP server (use * for every server)"
+        )));
+    }
+    if out.len() > MAX_SPECIALIST_MCP_SERVERS {
+        return Err(Error::Config(format!("{key} names too many MCP servers")));
+    }
+    Ok(out)
+}
 
 /// Default listen port (used when `COPILOT_HTTP_PORT` is unset).
 pub const DEFAULT_PORT: u16 = 3100;
@@ -194,6 +274,14 @@ pub struct HttpConfig {
     pub max_streams: usize,
     /// Seed the (paused) 15-minute alert digest task on connect.
     pub seed_digest_task: bool,
+    /// Specialist investigation lanes that exist besides the general one
+    /// (`COPILOT_SPECIALISTS`).
+    pub specialists: Vec<Specialist>,
+    /// Operator-chosen MCP servers per specialist
+    /// (`COPILOT_SPECIALIST_<NAME>_MCP_SERVERS`); an empty list means every
+    /// server. Specialists without an entry use
+    /// [`Specialist::default_mcp_servers`].
+    pub specialist_mcp_servers: BTreeMap<Specialist, Vec<String>>,
 }
 
 impl HttpConfig {
@@ -233,6 +321,8 @@ impl HttpConfig {
             max_pending_per_lane: 8,
             max_streams: 256,
             seed_digest_task: true,
+            specialists: Specialist::ALL.to_vec(),
+            specialist_mcp_servers: BTreeMap::new(),
         }
     }
 
@@ -320,7 +410,38 @@ impl HttpConfig {
         ));
         cfg.palace_host_exec = parse_host_exec(env.get(HOST_EXEC_ENV).as_deref())?;
         cfg.evals_legacy_group_dir = env.get_bool(EVALS_LEGACY_GROUP_DIR_ENV);
+        if let Some(list) = env.get(SPECIALISTS_ENV) {
+            cfg.specialists = parse_specialists(&list)?;
+        }
+        for s in Specialist::ALL {
+            let key = specialist_mcp_env(s);
+            if let Some(list) = env.get(&key) {
+                cfg.specialist_mcp_servers
+                    .insert(s, parse_mcp_servers(&key, &list)?);
+            }
+        }
         Ok(cfg)
+    }
+
+    /// Whether `specialist` has a lane of its own.
+    pub fn specialist_enabled(&self, specialist: Specialist) -> bool {
+        self.specialists.contains(&specialist)
+    }
+
+    /// MCP servers the specialist's agent is given (empty: every server).
+    pub fn specialist_mcp_servers(&self, specialist: Specialist) -> Vec<String> {
+        self.specialist_mcp_servers
+            .get(&specialist)
+            .cloned()
+            .unwrap_or_else(|| specialist.default_mcp_servers())
+    }
+
+    /// Session keys of every investigation lane: the general one first,
+    /// then the enabled specialists.
+    pub fn investigation_session_keys(&self) -> Vec<String> {
+        std::iter::once(self.investigation_session_key().to_string())
+            .chain(self.specialists.iter().map(|s| specialist_session_key(*s)))
+            .collect()
     }
 
     /// Startup warning for a listen address that exposes the API (and its
@@ -442,6 +563,76 @@ mod tests {
 
     fn env(content: &str) -> EnvFile {
         EnvFile::from_str_content(content)
+    }
+
+    #[test]
+    fn specialists_default_to_all_and_can_be_narrowed_or_switched_off() {
+        let root = Path::new("/opt/talahon");
+        let groups = root.join("groups");
+        let load =
+            |content: &str| HttpConfig::from_env(root, &groups, chrono_tz::UTC, &env(content));
+
+        let cfg = load("").unwrap();
+        assert_eq!(cfg.specialists, Specialist::ALL.to_vec());
+        assert_eq!(
+            cfg.investigation_session_keys(),
+            vec![
+                "copilot-investigate",
+                "copilot-investigate-phishing",
+                "copilot-investigate-malware",
+                "copilot-investigate-ransomware",
+                "copilot-investigate-identity",
+                "copilot-investigate-network",
+            ]
+        );
+
+        for off in ["off", "none", "false", "0", "OFF"] {
+            let cfg = load(&format!("COPILOT_SPECIALISTS={off}\n")).unwrap();
+            assert!(cfg.specialists.is_empty(), "{off}");
+            assert_eq!(
+                cfg.investigation_session_keys(),
+                vec!["copilot-investigate"]
+            );
+        }
+        let cfg = load("COPILOT_SPECIALISTS=ransomware, Phishing,ransomware\n").unwrap();
+        assert_eq!(
+            cfg.specialists,
+            vec![Specialist::Phishing, Specialist::Ransomware]
+        );
+        assert!(cfg.specialist_enabled(Specialist::Phishing));
+        assert!(!cfg.specialist_enabled(Specialist::Network));
+        assert!(load("COPILOT_SPECIALISTS=phishing,dns\n").is_err());
+    }
+
+    #[test]
+    fn a_specialists_mcp_servers_can_be_set_per_specialist() {
+        let root = Path::new("/opt/talahon");
+        let groups = root.join("groups");
+        let load =
+            |content: &str| HttpConfig::from_env(root, &groups, chrono_tz::UTC, &env(content));
+
+        let cfg = load("").unwrap();
+        assert_eq!(
+            cfg.specialist_mcp_servers(Specialist::Phishing),
+            Specialist::Phishing.default_mcp_servers()
+        );
+        let cfg = load(
+            "COPILOT_SPECIALIST_PHISHING_MCP_SERVERS=copilot, mysql,copilot\n\
+             COPILOT_SPECIALIST_NETWORK_MCP_SERVERS=*\n",
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.specialist_mcp_servers(Specialist::Phishing),
+            vec!["copilot", "mysql"]
+        );
+        // `*`: every server (an empty selection).
+        assert!(cfg.specialist_mcp_servers(Specialist::Network).is_empty());
+        assert_eq!(
+            cfg.specialist_mcp_servers(Specialist::Malware),
+            Specialist::Malware.default_mcp_servers()
+        );
+        assert!(load("COPILOT_SPECIALIST_PHISHING_MCP_SERVERS=co pilot\n").is_err());
+        assert!(load("COPILOT_SPECIALIST_PHISHING_MCP_SERVERS=,\n").is_err());
     }
 
     #[test]

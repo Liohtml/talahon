@@ -116,6 +116,10 @@ pub struct ContainerInput {
     /// IANA timezone of the host, for timestamps shown to the model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timezone: Option<String>,
+    /// MCP servers whose tools this run may use (names from `.mcp.json`).
+    /// Empty: every configured server.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp_servers: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

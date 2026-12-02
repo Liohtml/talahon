@@ -22,6 +22,9 @@ groups/copilot/*
 groups/copilot/prompts/*
 !groups/copilot/prompts/*.txt
 !groups/copilot/prompts/README.md
+!groups/copilot/specialists/
+groups/copilot/specialists/*
+!groups/copilot/specialists/*.md
 
 # Secrets
 *.keys.json

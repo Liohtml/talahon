@@ -531,7 +531,7 @@ All endpoints except `/health` require `X-Api-Key` or `Authorization: Bearer`.
 
 | Endpoint | Purpose |
 |---|---|
-| `POST /investigate` | `{alert_id, customer_code, triggered_by?, template_override?}` → queued investigation, deduplicated per alert; `triggered_by` is `manual`, `scheduled` or `webhook` (default) |
+| `POST /investigate` | `{alert_id, customer_code, triggered_by?, template_override?, category?, alert_name?}` → queued investigation, deduplicated per alert; `triggered_by` is `manual`, `scheduled` or `webhook` (default); `category` (or a title tag such as `[Phishing]` in `alert_name`) hands the alert to a [specialist investigator](docs/COPILOT_INTEGRATION.md#specialist-investigators) |
 | `GET /investigations`, `GET /investigations/{id}` | Investigation status and structured verdicts |
 | `POST /message` | Analyst chat (SSE stream), per-user lanes via `user_id` |
 | `POST /session/reset` | `{scope, user_id?}` with scope `chat`, `investigate` or `all` |

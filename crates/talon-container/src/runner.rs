@@ -1745,6 +1745,7 @@ mod tests {
             llm: None,
             ephemeral: false,
             timezone: None,
+            mcp_servers: Vec::new(),
         }
     }
 

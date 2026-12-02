@@ -255,8 +255,8 @@ impl Channel for HttpChannel {
                     "HTTP channel: wrote SSE text chunk"
                 );
             }
-            SendOutcome::NoWriter if jid == self.state.lanes().investigate => {
-                // Expected on the investigation lane: its results reach
+            SendOutcome::NoWriter if self.state.lanes().is_investigation_lane(jid) => {
+                // Expected on the investigation lanes: their results reach
                 // CoPilot through the MCP write-back tools. Never fall back
                 // to another lane's writer.
                 tracing::debug!(
