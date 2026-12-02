@@ -552,8 +552,13 @@ async fn a_piped_follow_up_is_reported_to_the_container_as_activity() {
     settle().await;
     let c = FakeContainer::new("container-1");
     q.register_process(G1, c.clone(), IPC_KEY);
+    // Busy with its first turn: a follow-up is piped, but is no sign of
+    // life from the container.
+    assert!(q.send_message(G1, "while busy"));
     assert_eq!(c.inputs.load(Ordering::SeqCst), 0);
 
+    // Waiting for input: the follow-up starts a new turn.
+    q.notify_idle(G1);
     assert!(q.send_message(G1, "hello"));
     assert_eq!(c.inputs.load(Ordering::SeqCst), 1);
 

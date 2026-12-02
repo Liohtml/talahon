@@ -558,10 +558,22 @@ impl Agent {
             CompactMode::All => Some(self.history.len()).filter(|n| *n > 0),
             CompactMode::KeepRecent => {
                 let threshold = self.model.compaction_threshold(self.settings.compact_ratio);
+                // Same allowance as in `maybe_compact`: the estimate
+                // undercounts JSON, and tool definitions are JSON.
                 let fixed = estimate_conversation_tokens(
                     &[ChatMessage::system(self.system_prompt.clone())],
                     self.tools.definitions(),
-                );
+                )
+                .saturating_mul(3)
+                    / 2;
+                if fixed.saturating_add(u64::from(self.model.summary_max_tokens())) >= threshold {
+                    tracing::warn!(
+                        fixed_tokens = fixed,
+                        threshold,
+                        "system prompt and tools alone fill the compaction threshold; \
+                         the context window is too small for this tool set"
+                    );
+                }
                 compact::choose_cut(
                     &self.history,
                     self.settings.keep_recent_turns,

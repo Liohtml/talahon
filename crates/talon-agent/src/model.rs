@@ -178,7 +178,7 @@ mod tests {
         assert_eq!(big_out.compaction_threshold(0.75), 32_768 - 16_512);
         assert_eq!(m.keep_budget(), 9_830);
         assert_eq!(m.summary_max_tokens(), 3_276);
-        // Small fixed part: the 30 % cap applies.
+        // No fixed part: a third of the room, below the 30 % cap.
         assert_eq!(m.keep_budget_within(24_576, 0), (24_576 - 3_276) / 3);
         let roomy = ModelSettings::new("m", 1_000_000);
         assert_eq!(roomy.keep_budget_within(750_000, 0), (750_000 - 4_096) / 3);

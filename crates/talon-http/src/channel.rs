@@ -266,13 +266,13 @@ impl Channel for HttpChannel {
                 );
             }
             SendOutcome::NoWriter => {
-                // A chat answer nobody is waiting for any more: the caller
+                // A chat answer nobody is waiting for: usually the caller
                 // closed its stream (gave up or timed out) before the agent
                 // finished. Worth a visible line, the answer is lost.
                 tracing::warn!(
                     jid,
                     length = text.len(),
-                    "HTTP channel: chat answer dropped, the caller's stream is closed"
+                    "HTTP channel: chat answer dropped, no open stream on this lane"
                 );
             }
             SendOutcome::Overflow => {

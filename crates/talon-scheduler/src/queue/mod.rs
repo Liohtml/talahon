@@ -74,10 +74,11 @@ pub trait RunningContainer: Send + Sync {
     /// Stop the container (graceful stop, then kill).
     async fn stop(&self) -> talon_core::Result<()>;
 
-    /// A follow-up message was piped into the container. Implementations
-    /// treat it as activity, so the turn it starts is not cut short by a
-    /// timeout that began with the previous answer. The default does
-    /// nothing.
+    /// A follow-up message was piped into the container while it was
+    /// waiting for input. Implementations treat it as activity, so the turn
+    /// it starts is not cut short by a timeout that began with the previous
+    /// answer. Not called for a container that is busy with a turn. The
+    /// default does nothing.
     fn input_piped(&self) {}
 }
 
@@ -533,7 +534,11 @@ impl GroupQueue {
                     chars = text.len(),
                     "follow-up piped to container"
                 );
-                if let Some(container) = container {
+                // Only an agent that was waiting for input starts a new
+                // turn with this message. A busy one is already covered by
+                // its own output; extending its timeout here would keep a
+                // hung turn alive for as long as messages keep coming.
+                if was_idle && let Some(container) = container {
                     container.input_piped();
                 }
                 Some(file)

@@ -856,8 +856,11 @@ impl Tool for SubmitTriageReportTool {
         // from the alert. A model that passes some other `report_id` would
         // leave the investigation without a verdict, so also keep a copy
         // under the derived id.
+        // An alert id without a usable character has no derived id on the
+        // host side either (`derive_report_id` falls back to "report").
         let derived = derive_report_id(&report.alert_id);
-        if derived != id && valid_report_id(&derived) {
+        let has_alert_id = !report.alert_id.trim_start_matches('.').is_empty();
+        if has_alert_id && derived != id && valid_report_id(&derived) {
             for (ext, data) in [("json", json_bytes.as_slice()), ("md", markdown.as_bytes())] {
                 let path = dir.join(format!("{derived}.{ext}"));
                 if let Err(e) = write_atomic(&path, data).await {
