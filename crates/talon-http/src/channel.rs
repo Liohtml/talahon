@@ -255,7 +255,7 @@ impl Channel for HttpChannel {
                     "HTTP channel: wrote SSE text chunk"
                 );
             }
-            SendOutcome::NoWriter => {
+            SendOutcome::NoWriter if jid == self.state.lanes().investigate => {
                 // Expected on the investigation lane: its results reach
                 // CoPilot through the MCP write-back tools. Never fall back
                 // to another lane's writer.
@@ -263,6 +263,16 @@ impl Channel for HttpChannel {
                     jid,
                     length = text.len(),
                     "HTTP channel: no SSE writer for lane, dropping chunk"
+                );
+            }
+            SendOutcome::NoWriter => {
+                // A chat answer nobody is waiting for: usually the caller
+                // closed its stream (gave up or timed out) before the agent
+                // finished. Worth a visible line, the answer is lost.
+                tracing::warn!(
+                    jid,
+                    length = text.len(),
+                    "HTTP channel: chat answer dropped, no open stream on this lane"
                 );
             }
             SendOutcome::Overflow => {

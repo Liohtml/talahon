@@ -852,6 +852,22 @@ impl Tool for SubmitTriageReportTool {
                 return ToolOutput::err(format!("failed to write {}: {e}", path.display()));
             }
         }
+        // The host reads the verdict from `<job id>` or from the id derived
+        // from the alert. A model that passes some other `report_id` would
+        // leave the investigation without a verdict, so also keep a copy
+        // under the derived id.
+        // An alert id without a usable character has no derived id on the
+        // host side either (`derive_report_id` falls back to "report").
+        let derived = derive_report_id(&report.alert_id);
+        let has_alert_id = !report.alert_id.trim_start_matches('.').is_empty();
+        if has_alert_id && derived != id && valid_report_id(&derived) {
+            for (ext, data) in [("json", json_bytes.as_slice()), ("md", markdown.as_bytes())] {
+                let path = dir.join(format!("{derived}.{ext}"));
+                if let Err(e) = write_atomic(&path, data).await {
+                    tracing::warn!(path = %path.display(), error = %e, "cannot write the alert-id copy of the report");
+                }
+            }
+        }
         let digest = hex::encode(Sha256::digest(&json_bytes));
         tracing::info!(report_id = %id, verdict = ?report.verdict, severity = %report.severity.as_str(), "triage report saved");
         let mut out = format!(
@@ -1176,6 +1192,10 @@ mod tests {
             .collect();
         assert!(leftovers.is_empty());
 
+        // A caller-chosen id also leaves a copy under the alert-derived id,
+        // which is where the host looks for the verdict.
+        std::fs::remove_file(&json_path).unwrap();
+        std::fs::remove_file(&md_path).unwrap();
         let out = t
             .call(
                 json!({"report": report_json(), "report_id": "custom-1"}),
@@ -1184,6 +1204,11 @@ mod tests {
             .await;
         assert!(!out.is_error);
         assert!(dir.path().join("reports/custom-1.json").exists());
+        assert_eq!(
+            std::fs::read(&json_path).unwrap(),
+            std::fs::read(dir.path().join("reports/custom-1.json")).unwrap()
+        );
+        assert!(md_path.exists());
         let out = t
             .call(
                 json!({"report": report_json(), "report_id": "../evil"}),

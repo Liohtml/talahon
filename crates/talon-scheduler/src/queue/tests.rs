@@ -104,6 +104,7 @@ impl Events {
 struct FakeContainer {
     name: String,
     stops: AtomicUsize,
+    inputs: AtomicUsize,
     on_stop: Option<Gates>,
 }
 
@@ -112,6 +113,7 @@ impl FakeContainer {
         Arc::new(Self {
             name: name.into(),
             stops: AtomicUsize::new(0),
+            inputs: AtomicUsize::new(0),
             on_stop: None,
         })
     }
@@ -129,6 +131,10 @@ impl RunningContainer for FakeContainer {
             gates.release(0);
         }
         Ok(())
+    }
+
+    fn input_piped(&self) {
+        self.inputs.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -530,6 +536,31 @@ async fn send_message_resets_idle_waiting_so_a_task_enqueue_does_not_preempt() {
 
     q.enqueue_task(G1, "task-1");
     assert!(!take_close(dir.path()));
+
+    gates.release(0);
+    settle().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_piped_follow_up_is_reported_to_the_container_as_activity() {
+    let dir = tempfile::tempdir().unwrap();
+    let gates = Gates::default();
+    let events = Events::default();
+    let q = gated_queue(dir.path(), 2, &gates, &events);
+
+    q.enqueue_message_check(G1);
+    settle().await;
+    let c = FakeContainer::new("container-1");
+    q.register_process(G1, c.clone(), IPC_KEY);
+    // Busy with its first turn: a follow-up is piped, but is no sign of
+    // life from the container.
+    assert!(q.send_message(G1, "while busy"));
+    assert_eq!(c.inputs.load(Ordering::SeqCst), 0);
+
+    // Waiting for input: the follow-up starts a new turn.
+    q.notify_idle(G1);
+    assert!(q.send_message(G1, "hello"));
+    assert_eq!(c.inputs.load(Ordering::SeqCst), 1);
 
     gates.release(0);
     settle().await;
@@ -938,6 +969,7 @@ async fn shutdown_stops_containers_when_configured() {
     let c = Arc::new(FakeContainer {
         name: "c1".into(),
         stops: AtomicUsize::new(0),
+        inputs: AtomicUsize::new(0),
         on_stop: Some(gates.clone()),
     });
     q.register_process(G1, c.clone(), IPC_KEY);
