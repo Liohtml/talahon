@@ -167,13 +167,30 @@ fn render_with_cap(messages: &[ChatMessage], cap: usize) -> String {
     out
 }
 
-/// Messages for the summarization request.
-pub fn summary_request_messages(head: &[ChatMessage], max_chars: usize) -> Vec<ChatMessage> {
+/// Word limit stated to the summarizer for a reply capped at `max_tokens`.
+///
+/// Identifier-heavy security text runs at roughly two tokens per word, so
+/// two fifths of the token cap leaves a margin; without a stated limit the
+/// summarizer writes until `max_tokens` cuts it off mid-sentence.
+pub fn summary_word_limit(max_tokens: u32) -> u32 {
+    (max_tokens.saturating_mul(2) / 5).max(100)
+}
+
+/// Messages for the summarization request. `max_tokens` is the cap of the
+/// reply; the request tells the summarizer the matching word limit.
+pub fn summary_request_messages(
+    head: &[ChatMessage],
+    max_chars: usize,
+    max_tokens: u32,
+) -> Vec<ChatMessage> {
     vec![
         ChatMessage::system(SUMMARIZER_SYSTEM),
         ChatMessage::user(format!(
-            "Summarize this transcript:\n\n<transcript>\n{}\n</transcript>",
-            render_transcript(head, max_chars)
+            "Summarize this transcript:\n\n<transcript>\n{}\n</transcript>\n\nKeep the whole \
+             summary under {} words: anything beyond that is cut off and lost, so put the \
+             facts needed to continue first.",
+            render_transcript(head, max_chars),
+            summary_word_limit(max_tokens)
         )),
     ]
 }
@@ -424,9 +441,12 @@ mod tests {
         assert!(t.contains("### Tool result"));
         let small = render_transcript(&h, 1_000);
         assert!(small.chars().count() <= 1_100);
-        let msgs = summary_request_messages(&h, 5_000);
+        let msgs = summary_request_messages(&h, 5_000, 4_096);
         assert_eq!(msgs[0].role, Role::System);
         assert!(msgs[1].text().starts_with("Summarize this transcript"));
+        assert!(msgs[1].text().contains("under 1638 words"));
+        assert_eq!(summary_word_limit(512), 204);
+        assert_eq!(summary_word_limit(10), 100);
     }
 
     #[test]

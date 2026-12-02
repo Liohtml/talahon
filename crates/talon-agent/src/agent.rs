@@ -556,11 +556,18 @@ impl Agent {
     pub async fn compact(&mut self, mode: CompactMode) -> Result<bool, AgentError> {
         let cut = match mode {
             CompactMode::All => Some(self.history.len()).filter(|n| *n > 0),
-            CompactMode::KeepRecent => compact::choose_cut(
-                &self.history,
-                self.settings.keep_recent_turns,
-                self.model.keep_budget(),
-            ),
+            CompactMode::KeepRecent => {
+                let threshold = self.model.compaction_threshold(self.settings.compact_ratio);
+                let fixed = estimate_conversation_tokens(
+                    &[ChatMessage::system(self.system_prompt.clone())],
+                    self.tools.definitions(),
+                );
+                compact::choose_cut(
+                    &self.history,
+                    self.settings.keep_recent_turns,
+                    self.model.keep_budget_within(threshold, fixed),
+                )
+            }
         };
         let Some(cut) = cut else {
             tracing::info!("nothing to compact");
@@ -599,17 +606,25 @@ impl Agent {
             .max(1_024);
         let max_chars = usize::try_from(input_tokens.saturating_mul(3)).unwrap_or(usize::MAX);
         let req = self.model.fast_request(
-            compact::summary_request_messages(head, max_chars),
+            compact::summary_request_messages(head, max_chars, max_tokens),
             max_tokens,
         );
         match self.call_backend(&req).await {
-            Ok(resp) => match compact::parse_summary(resp.message.text()) {
-                Some(s) => Ok(s),
-                None => {
-                    tracing::warn!("summarizer returned nothing; using a mechanical summary");
-                    Ok(compact::fallback_summary(head))
+            Ok(resp) => {
+                if resp.is_truncated() {
+                    tracing::warn!(
+                        max_tokens,
+                        "compaction summary was cut off at max_tokens; its end is missing"
+                    );
                 }
-            },
+                match compact::parse_summary(resp.message.text()) {
+                    Some(s) => Ok(s),
+                    None => {
+                        tracing::warn!("summarizer returned nothing; using a mechanical summary");
+                        Ok(compact::fallback_summary(head))
+                    }
+                }
+            }
             Err(AgentError::Cancelled) => Err(AgentError::Cancelled),
             Err(e) => {
                 tracing::warn!(

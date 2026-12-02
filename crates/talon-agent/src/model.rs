@@ -10,6 +10,9 @@ use talon_llm::{ChatMessage, ChatRequest};
 /// the compaction threshold.
 const TEMPLATE_MARGIN_TOKENS: u64 = 512;
 
+/// Smallest verbatim tail [`ModelSettings::keep_budget_within`] returns.
+const MIN_KEEP_TOKENS: u64 = 1_024;
+
 /// Which model to use and how to sample.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModelSettings {
@@ -102,6 +105,23 @@ impl ModelSettings {
         self.max_context_tokens * 3 / 10
     }
 
+    /// Tail budget for one compaction, given the compaction `threshold` and
+    /// the tokens every request carries regardless of history (system
+    /// prompt and tool definitions, `fixed_tokens`).
+    ///
+    /// [`Self::keep_budget`] alone ignores that fixed part: with a large
+    /// tool catalogue the prompt is back at the threshold one or two turns
+    /// after a compaction, so the agent compacts on almost every turn. The
+    /// tail therefore gets at most a third of what the threshold leaves
+    /// after the fixed part and the summary, which keeps two thirds free for
+    /// new turns.
+    pub fn keep_budget_within(&self, threshold: u64, fixed_tokens: u64) -> u64 {
+        let reserved = fixed_tokens.saturating_add(u64::from(self.summary_max_tokens()));
+        let room = threshold.saturating_sub(reserved);
+        let cap = self.keep_budget();
+        cap.min(room / 3).max(MIN_KEEP_TOKENS.min(cap))
+    }
+
     /// `max_tokens` for a compaction summary.
     pub fn summary_max_tokens(&self) -> u32 {
         let n = (self.max_context_tokens / 10).clamp(512, 4096);
@@ -158,6 +178,20 @@ mod tests {
         assert_eq!(big_out.compaction_threshold(0.75), 32_768 - 16_512);
         assert_eq!(m.keep_budget(), 9_830);
         assert_eq!(m.summary_max_tokens(), 3_276);
+        // Small fixed part: the 30 % cap applies.
+        assert_eq!(m.keep_budget_within(24_576, 0), (24_576 - 3_276) / 3);
+        let roomy = ModelSettings::new("m", 1_000_000);
+        assert_eq!(roomy.keep_budget_within(750_000, 0), (750_000 - 4_096) / 3);
+        assert_eq!(roomy.keep_budget_within(1_000_000, 0), 300_000);
+        // A tool catalogue of 28K tokens in an 80K window: 60000 - 28000 -
+        // 4096 = 27904 left, a third of it is kept instead of 24000.
+        let talon = ModelSettings::new("m", 80_000);
+        assert_eq!(talon.keep_budget(), 24_000);
+        assert_eq!(talon.keep_budget_within(60_000, 28_000), 9_301);
+        // Nothing left: a small floor so the latest exchange survives.
+        assert_eq!(talon.keep_budget_within(60_000, 70_000), 1_024);
+        let tiny = ModelSettings::new("m", 2_000);
+        assert_eq!(tiny.keep_budget_within(1_500, 5_000), 600);
         let zero = ModelSettings::new("m", 0);
         assert_eq!(zero.max_context_tokens, 32_768);
         assert_eq!(zero.fast_model, "m");
