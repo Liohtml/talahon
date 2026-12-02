@@ -20,7 +20,8 @@
 //!    [`RunnerConfig::max_result_bytes_per_run`] bytes of results stop the
 //!    container and end the run with [`RunOutcome::OutputLimitExceeded`].
 //! 5. Hard timeout = `max(group timeout || CONTAINER_TIMEOUT, IDLE_TIMEOUT +
-//!    30 s)`, reset by every frame — but never beyond the absolute cap
+//!    30 s)`, reset by every frame and by new input
+//!    ([`ContainerHandle::note_input`]) — but never beyond the absolute cap
 //!    `hard timeout × max_run_time_factor` from the start of the run. On
 //!    timeout (or [`ContainerHandle::stop`]) the container gets `<runtime>
 //!    stop -t <grace>`; if it is still alive after the grace period it is
@@ -47,7 +48,7 @@ use talon_core::paths::is_valid_group_folder;
 use talon_core::protocol::{ContainerInput, ContainerOutput, OutputStatus, SessionUsage};
 use talon_core::types::{ContainerConfig, RegisteredGroup};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Notify, mpsc, watch};
 use tokio::time::{Instant, sleep_until};
 use tokio_util::sync::CancellationToken;
 
@@ -455,6 +456,8 @@ struct HandleInner {
     cancel: CancellationToken,
     exited: watch::Receiver<bool>,
     max_stop_wait: Duration,
+    /// Signalled when the host hands the container new input.
+    input: Arc<Notify>,
 }
 
 /// Handle to a running container, for the group queue.
@@ -491,6 +494,14 @@ impl ContainerHandle {
     /// `true` after [`Self::stop`] / [`Self::request_stop`].
     pub fn is_stop_requested(&self) -> bool {
         self.inner.cancel.is_cancelled()
+    }
+
+    /// Tell the run loop that new input was handed to the container (a
+    /// follow-up piped into it). Counts as activity like an output frame:
+    /// the hard timeout restarts (up to the absolute cap), so the new turn
+    /// gets a full window instead of what the previous one left over.
+    pub fn note_input(&self) {
+        self.inner.input.notify_one();
     }
 
     /// Ask the run loop to stop the container (non-blocking).
@@ -783,6 +794,7 @@ impl ContainerRunner {
         let cancel = CancellationToken::new();
         let (exited_tx, exited_rx) = watch::channel(false);
         let cfg = &self.config;
+        let input = Arc::new(Notify::new());
         let handle = ContainerHandle {
             inner: Arc::new(HandleInner {
                 name: prepared.name.clone(),
@@ -794,6 +806,7 @@ impl ContainerRunner {
                     .saturating_add(cfg.kill_after)
                     .saturating_add(cfg.exit_drain.saturating_mul(3))
                     .saturating_add(Duration::from_secs(5)),
+                input: Arc::clone(&input),
             }),
         };
 
@@ -826,7 +839,7 @@ impl ContainerRunner {
             started: Instant::now(),
         };
         let task = tokio::spawn(run_loop(
-            ctx, process, input_json, handler, cancel, exited_tx,
+            ctx, process, input_json, handler, cancel, exited_tx, input,
         ));
         Ok(StartedContainer {
             handle,
@@ -1133,6 +1146,7 @@ async fn run_loop<H: OutputHandler>(
     handler: H,
     cancel: CancellationToken,
     exited_tx: watch::Sender<bool>,
+    input: Arc<Notify>,
 ) -> RunResult {
     let SpawnedProcess {
         stdin,
@@ -1275,6 +1289,11 @@ async fn run_loop<H: OutputHandler>(
             res = control.wait(), if st.exit.is_none() => {
                 st.exit = Some(res);
                 st.drain_until = Some(after(Instant::now(), ctx.exit_drain));
+            }
+            () = input.notified(), if st.exit.is_none() && !st.timed_out && !st.stop_requested && st.limit.is_none() => {
+                // New input is activity too: the turn it starts gets a
+                // full hard timeout (up to the cap), not the remainder.
+                deadline = after(Instant::now(), ctx.hard_timeout).min(cap_at);
             }
             _ = sleep_until(deadline), if st.exit.is_none() && !st.timed_out && !st.stop_requested && st.limit.is_none() => {
                 st.timed_out = true;
@@ -1910,6 +1929,37 @@ mod tests {
     }
 
     // --- additional behaviour ---
+
+    #[tokio::test(start_paused = true)]
+    async fn new_input_resets_the_hard_timeout() {
+        let h = harness();
+        let (spawner, mut proc) = FakeSpawner::new();
+        let mut cfg = h.config();
+        cfg.idle_timeout = Duration::from_secs(60);
+        cfg.idle_grace = Duration::from_secs(0);
+        cfg.container_timeout = Duration::from_secs(60);
+        cfg.max_run_time_factor = 10;
+        let runner = h.runner(cfg, spawner);
+        let (_seen, handler) = recording_handler();
+        let started = runner
+            .start(RunSpec::new(test_group(), test_input()), handler)
+            .await
+            .unwrap();
+        proc.stdout.write_all(&framed("first", "s")).await.unwrap();
+        // A follow-up arrives 50 s after the answer and takes 50 s more:
+        // 100 s without a frame, but never 60 s without activity.
+        tokio::time::sleep(Duration::from_secs(50)).await;
+        started.handle().note_input();
+        tokio::time::sleep(Duration::from_secs(50)).await;
+        assert!(h.exec.calls().is_empty(), "timeout must not have fired");
+        proc.stdout.write_all(&framed("second", "s")).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        proc.exit(0);
+        drop(proc.stdout);
+        let result = started.wait().await;
+        assert!(result.is_success());
+        assert_eq!(result.last_result.as_deref(), Some("second"));
+    }
 
     #[tokio::test(start_paused = true)]
     async fn frames_reset_the_hard_timeout() {

@@ -78,6 +78,10 @@ impl RunningContainer for QueueContainer {
         self.0.stop().await;
         Ok(())
     }
+
+    fn input_piped(&self) {
+        self.0.note_input();
+    }
 }
 
 /// Production [`ContainerLauncher`] over [`ContainerRunner`].

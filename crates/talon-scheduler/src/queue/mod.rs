@@ -73,6 +73,12 @@ pub trait RunningContainer: Send + Sync {
 
     /// Stop the container (graceful stop, then kill).
     async fn stop(&self) -> talon_core::Result<()>;
+
+    /// A follow-up message was piped into the container. Implementations
+    /// treat it as activity, so the turn it starts is not cut short by a
+    /// timeout that began with the previous answer. The default does
+    /// nothing.
+    fn input_piped(&self) {}
 }
 
 /// Queue configuration.
@@ -497,7 +503,7 @@ impl GroupQueue {
     /// file written. The agent reports the files each turn consumed with the
     /// turn's output, so the caller can tell when this message was answered.
     pub fn pipe_message(&self, chat_jid: &str, text: &str) -> Option<String> {
-        let (run_id, ipc_key, was_idle) = {
+        let (run_id, ipc_key, was_idle, container) = {
             let mut st = self.inner.lock();
             let active = st.lanes.get_mut(chat_jid).and_then(|l| l.active.as_mut())?;
             // A closing container stops reading input once it has seen
@@ -510,7 +516,7 @@ impl GroupQueue {
             // The agent is about to receive work: no longer idle, so a task
             // enqueued meanwhile must not preempt it.
             let was_idle = std::mem::replace(&mut active.idle_waiting, false);
-            (active.id, key, was_idle)
+            (active.id, key, was_idle, active.container.clone())
         };
         let written = ipc_input::write_message(&self.inner.config.data_dir, &ipc_key, text)
             .and_then(|path| {
@@ -527,6 +533,9 @@ impl GroupQueue {
                     chars = text.len(),
                     "follow-up piped to container"
                 );
+                if let Some(container) = container {
+                    container.input_piped();
+                }
                 Some(file)
             }
             Err(e) => {
