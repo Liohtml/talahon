@@ -2,6 +2,10 @@
 
 All notable changes to Talon are documented in this file.
 
+## [3.2.1] - 2026-12-02
+
+- fix: compaction on every step, lost verdicts and cut-off follow-up turns (#29)
+
 ## [3.2.0] - 2026-11-18
 
 - feat(cve): offline CVE data, synced by the host and read by a local MCP server (#24)
