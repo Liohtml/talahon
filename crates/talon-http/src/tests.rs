@@ -570,8 +570,11 @@ async fn reset_all_enumerates_every_user_lane() {
         .send(authed("POST", "/session/reset", Some(r#"{"scope":"all"}"#)))
         .await;
     let v = body_json(res).await;
-    // Chat, the general investigation lane, the specialists, both users.
-    assert_eq!(v["cleared"], 4 + Specialist::ALL.len());
+    // Chat, the general investigation lanes, the specialists, both users.
+    assert_eq!(
+        v["cleared"],
+        3 + crate::lanes::MAX_GENERAL_INVESTIGATION_LANES + Specialist::ALL.len()
+    );
     let mut cleared = h.host.cleared();
     cleared.sort();
     let mut expected = vec![
@@ -584,6 +587,10 @@ async fn reset_all_enumerates_every_user_lane() {
         Specialist::ALL
             .iter()
             .map(|sp| format!("{INVESTIGATE_JID}:{}", sp.slug())),
+    );
+    expected.extend(
+        (2..=crate::lanes::MAX_GENERAL_INVESTIGATION_LANES)
+            .map(|n| format!("{INVESTIGATE_JID}:general-{n}")),
     );
     expected.sort();
     assert_eq!(cleared, expected);
@@ -615,7 +622,10 @@ async fn reset_reports_only_lanes_that_were_cleared() {
     // Every registered investigation lane is reported, the general first.
     let lanes = body_json(res).await["lanes"].clone();
     assert_eq!(lanes[0], INVESTIGATE_JID);
-    assert_eq!(lanes.as_array().unwrap().len(), 1 + Specialist::ALL.len());
+    assert_eq!(
+        lanes.as_array().unwrap().len(),
+        crate::lanes::MAX_GENERAL_INVESTIGATION_LANES + Specialist::ALL.len()
+    );
 }
 
 #[tokio::test]
@@ -931,6 +941,85 @@ async fn specialist_lanes_are_registered_next_to_the_general_one() {
 }
 
 #[tokio::test]
+async fn further_general_lanes_are_registered_with_their_own_session() {
+    let h = connected_harness().await;
+    let general = h.host.group(INVESTIGATE_JID).unwrap();
+    for n in 2..=crate::lanes::MAX_GENERAL_INVESTIGATION_LANES {
+        let jid = format!("{INVESTIGATE_JID}:general-{n}");
+        assert!(h.host.registrations().contains(&(jid.clone(), true)));
+        let lane = h.host.group(&jid).unwrap();
+        let key = format!("copilot-investigate-general-{n}");
+        assert_eq!(lane.session_key.as_deref(), Some(key.as_str()));
+        assert_eq!(lane.ipc_key.as_deref(), Some(key.as_str()));
+        assert_eq!(lane.folder, general.folder);
+        assert!(lane.ephemeral_session);
+        assert!(!lane.trusted_session_commands);
+        assert_eq!(lane.container_config, general.container_config);
+    }
+    // Every general lane counts as an investigation lane.
+    let jids = h.state.investigation_lane_jids();
+    assert_eq!(jids[0], INVESTIGATE_JID);
+    assert!(jids.contains(&format!("{INVESTIGATE_JID}:general-2")));
+}
+
+#[tokio::test]
+async fn one_general_lane_keeps_every_alert_on_it() {
+    let h = connected_harness().await;
+    for id in 1..=3 {
+        let (_, task) = investigate_with(
+            &h,
+            &format!(r#"{{"alert_id":{id},"customer_code":"acme"}}"#),
+        )
+        .await;
+        assert_eq!(task.chat_jid, INVESTIGATE_JID);
+    }
+}
+
+#[tokio::test]
+async fn alerts_without_a_specialist_spread_over_the_general_lanes() {
+    let h = Harness::with_config(|c| c.investigation_lanes = 3);
+    h.state.register_base_lanes().await;
+    let mut lanes = Vec::new();
+    for id in 1..=4 {
+        let (v, task) = investigate_with(
+            &h,
+            &format!(r#"{{"alert_id":{id},"customer_code":"acme"}}"#),
+        )
+        .await;
+        assert_eq!(v["specialist"], Value::Null);
+        lanes.push(task.chat_jid);
+    }
+    // Fewest open jobs first, the lowest lane number on a tie.
+    assert_eq!(
+        lanes,
+        vec![
+            INVESTIGATE_JID.to_string(),
+            format!("{INVESTIGATE_JID}:general-2"),
+            format!("{INVESTIGATE_JID}:general-3"),
+            INVESTIGATE_JID.to_string(),
+        ]
+    );
+    // A finished job no longer counts: lane 2 is free again.
+    {
+        let mut tasks = h.store.tasks.lock().unwrap();
+        let t = tasks
+            .iter_mut()
+            .find(|t| t.chat_jid == format!("{INVESTIGATE_JID}:general-2"))
+            .unwrap();
+        t.status = TaskStatus::Completed;
+    }
+    let (_, task) = investigate_with(&h, r#"{"alert_id":5,"customer_code":"acme"}"#).await;
+    assert_eq!(task.chat_jid, format!("{INVESTIGATE_JID}:general-2"));
+    // A specialist still gets its own lane.
+    let (_, task) = investigate_with(
+        &h,
+        r#"{"alert_id":6,"customer_code":"acme","category":"phishing"}"#,
+    )
+    .await;
+    assert_eq!(task.chat_jid, format!("{INVESTIGATE_JID}:phishing"));
+}
+
+#[tokio::test]
 async fn an_alert_without_a_category_stays_on_the_general_lane() {
     let h = connected_harness().await;
     for body in [
@@ -1042,9 +1131,13 @@ async fn resetting_investigations_covers_the_specialist_lanes() {
         .await;
     assert_eq!(res.status(), StatusCode::OK);
     let cleared = h.host.cleared();
-    assert_eq!(cleared.len(), 1 + Specialist::ALL.len());
+    assert_eq!(
+        cleared.len(),
+        crate::lanes::MAX_GENERAL_INVESTIGATION_LANES + Specialist::ALL.len()
+    );
     assert_eq!(cleared[0], INVESTIGATE_JID);
     assert!(cleared.contains(&"http:copilot:investigate:network".to_string()));
+    assert!(cleared.contains(&"http:copilot:investigate:general-2".to_string()));
 }
 
 #[tokio::test]

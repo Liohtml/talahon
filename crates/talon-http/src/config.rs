@@ -25,6 +25,7 @@
 //! | `TALAHON_PALACE_HOST_EXEC` | unset | `unsafe` runs `mempalace/palace-call.sh` **on the host** when no palace runner is supplied. DANGEROUS: agents can write `mempalace-data/`, so this allows host code execution (MYTH-01) |
 //! | `COPILOT_HTTP_MAX_USER_LANES` | `256` | Cap on in-memory per-user lanes |
 //! | `COPILOT_HTTP_MAX_STREAMS` | `256` | Cap on concurrently open SSE streams |
+//! | `COPILOT_INVESTIGATION_LANES` | `1` | General investigation lanes (1-4) that take alerts without a specialist; each new alert goes to the one with the fewest open jobs, so up to this many run at once |
 //! | `COPILOT_SPECIALISTS` | `all` | Specialist investigators alerts are routed to, besides the general one: `all`, `off`, or a comma-separated list of `phishing`, `malware`, `ransomware`, `identity`, `network` |
 //! | `COPILOT_SPECIALIST_<NAME>_MCP_SERVERS` | built-in list | MCP servers (names from `.mcp.json`) the specialist `<NAME>` is given, comma-separated and including `copilot` and `mysql`; `*` gives it every server |
 //! | `COPILOT_EVALS_LEGACY_GROUP_DIR` | `false` | Migration only: `GET /evals` also reads the old `groups/<folder>/evals/`, which every CoPilot lane can write (forgeable records, N-2) |
@@ -51,7 +52,7 @@ use talon_core::paths::is_valid_group_folder;
 use talon_core::{Error, Result};
 
 use crate::files::EVALS_DIR;
-use crate::lanes::INVESTIGATE_SESSION_KEY;
+use crate::lanes::{INVESTIGATE_SESSION_KEY, MAX_GENERAL_INVESTIGATION_LANES, general_lane_slug};
 use crate::palace::{HOST_EXEC_ENV, HOST_EXEC_UNSAFE};
 use crate::specialist::Specialist;
 
@@ -66,6 +67,17 @@ const MAX_SPECIALIST_MCP_SERVERS: usize = 64;
 /// (`copilot-investigate-<slug>`).
 pub fn specialist_session_key(specialist: Specialist) -> String {
     format!("{INVESTIGATE_SESSION_KEY}-{}", specialist.slug())
+}
+
+/// Session (and IPC) key of general investigation lane `n` (1-based):
+/// lane 1 keeps the investigation lane's own key, so its state directory
+/// and the eval records in it stay where they were.
+pub fn general_session_key(n: usize) -> String {
+    if n <= 1 {
+        INVESTIGATE_SESSION_KEY.to_string()
+    } else {
+        format!("{INVESTIGATE_SESSION_KEY}-{}", general_lane_slug(n))
+    }
 }
 
 /// `COPILOT_SPECIALIST_<NAME>_MCP_SERVERS` for `specialist`.
@@ -288,6 +300,10 @@ pub struct HttpConfig {
     /// Specialists that alerts are routed to (`COPILOT_SPECIALISTS`). The
     /// lanes of the others still exist but receive nothing new.
     pub specialists: Vec<Specialist>,
+    /// `COPILOT_INVESTIGATION_LANES`: how many general investigation lanes
+    /// take new alerts without a specialist (1 to
+    /// [`MAX_GENERAL_INVESTIGATION_LANES`]; 1 = one investigation at a time).
+    pub investigation_lanes: usize,
     /// Operator-chosen MCP servers per specialist
     /// (`COPILOT_SPECIALIST_<NAME>_MCP_SERVERS`); an empty list means every
     /// server. Specialists without an entry use
@@ -333,6 +349,7 @@ impl HttpConfig {
             max_streams: 256,
             seed_digest_task: true,
             specialists: Specialist::ALL.to_vec(),
+            investigation_lanes: 1,
             specialist_mcp_servers: BTreeMap::new(),
         }
     }
@@ -402,6 +419,9 @@ impl HttpConfig {
         cfg.palace_timeout =
             Duration::from_millis(env.get_u64("COPILOT_PALACE_TIMEOUT_MS", 30_000, 1_000));
         cfg.max_user_lanes = env.get_u64("COPILOT_HTTP_MAX_USER_LANES", 256, 1) as usize;
+        cfg.investigation_lanes = usize::try_from(env.get_u64("COPILOT_INVESTIGATION_LANES", 1, 1))
+            .unwrap_or(MAX_GENERAL_INVESTIGATION_LANES)
+            .min(MAX_GENERAL_INVESTIGATION_LANES);
         cfg.max_streams = env.get_u64("COPILOT_HTTP_MAX_STREAMS", 256, 1) as usize;
         cfg.tls_terminated = env.get_bool("COPILOT_HTTP_TLS_TERMINATED");
         cfg.max_connections = env.get_u64(
@@ -452,7 +472,8 @@ impl HttpConfig {
     /// lane (only the routing changes), so work queued for it earlier and
     /// records it wrote stay reachable.
     pub fn investigation_session_keys(&self) -> Vec<String> {
-        std::iter::once(self.investigation_session_key().to_string())
+        (1..=MAX_GENERAL_INVESTIGATION_LANES)
+            .map(general_session_key)
             .chain(Specialist::ALL.iter().map(|s| specialist_session_key(*s)))
             .collect()
     }
@@ -591,6 +612,9 @@ mod tests {
             cfg.investigation_session_keys(),
             vec![
                 "copilot-investigate",
+                "copilot-investigate-general-2",
+                "copilot-investigate-general-3",
+                "copilot-investigate-general-4",
                 "copilot-investigate-phishing",
                 "copilot-investigate-malware",
                 "copilot-investigate-ransomware",
@@ -603,7 +627,7 @@ mod tests {
             let cfg = load(&format!("COPILOT_SPECIALISTS={off}\n")).unwrap();
             assert!(cfg.specialists.is_empty(), "{off}");
             // The lanes stay; only the routing is off.
-            assert_eq!(cfg.investigation_session_keys().len(), 6);
+            assert_eq!(cfg.investigation_session_keys().len(), 9);
         }
         let cfg = load("COPILOT_SPECIALISTS=ransomware, Phishing,ransomware\n").unwrap();
         assert_eq!(
@@ -613,6 +637,41 @@ mod tests {
         assert!(cfg.specialist_enabled(Specialist::Phishing));
         assert!(!cfg.specialist_enabled(Specialist::Network));
         assert!(load("COPILOT_SPECIALISTS=phishing,dns\n").is_err());
+    }
+
+    #[test]
+    fn investigation_lanes_default_to_one_and_are_capped() {
+        let root = Path::new("/opt/talahon");
+        let groups = root.join("groups");
+        let load =
+            |content: &str| HttpConfig::from_env(root, &groups, chrono_tz::UTC, &env(content));
+        assert_eq!(load("").unwrap().investigation_lanes, 1);
+        assert_eq!(
+            load("COPILOT_INVESTIGATION_LANES=2\n")
+                .unwrap()
+                .investigation_lanes,
+            2
+        );
+        assert_eq!(
+            load("COPILOT_INVESTIGATION_LANES=99\n")
+                .unwrap()
+                .investigation_lanes,
+            MAX_GENERAL_INVESTIGATION_LANES
+        );
+        // Below the minimum: the reader's floor applies.
+        assert_eq!(
+            load("COPILOT_INVESTIGATION_LANES=0\n")
+                .unwrap()
+                .investigation_lanes,
+            1
+        );
+        // Lane 1 keeps the old key; the others are valid folder names.
+        assert_eq!(general_session_key(1), INVESTIGATE_SESSION_KEY);
+        for n in 2..=MAX_GENERAL_INVESTIGATION_LANES {
+            assert!(talon_core::paths::is_valid_group_folder(
+                &general_session_key(n)
+            ));
+        }
     }
 
     #[test]

@@ -44,6 +44,18 @@ pub const USER_SESSION_KEY_PREFIX: &str = "copilot-u-";
 /// the container) is private to that lane and holds the eval records
 /// served by `GET /evals/{alert_id}`.
 pub const INVESTIGATE_SESSION_KEY: &str = "copilot-investigate";
+
+/// Most general investigation lanes `COPILOT_INVESTIGATION_LANES` can ask
+/// for. Every one of them is registered at start-up, whatever the setting:
+/// the setting only decides how many receive new work, so a job queued on
+/// a lane before the setting was lowered can still run.
+pub const MAX_GENERAL_INVESTIGATION_LANES: usize = 4;
+
+/// Lane slug of general investigation lane `n` (2 and up; lane 1 is the
+/// plain investigation lane and has no slug).
+pub fn general_lane_slug(n: usize) -> String {
+    format!("general-{n}")
+}
 /// Max characters of a CoPilot user id (`^[A-Za-z0-9_-]{1,48}$`).
 pub const MAX_USER_ID_CHARS: usize = 48;
 /// Characters of the lowercased user id kept in a per-user session/IPC key
@@ -105,13 +117,35 @@ impl LaneIds {
         format!("{}:{}", self.investigate, specialist.slug())
     }
 
-    /// Whether `jid` is the general investigation lane or a specialist's.
+    /// JID of general investigation lane `n` (1-based): lane 1 is the
+    /// investigation lane itself, lanes 2 and up hang below it
+    /// (`<base>:investigate:general-<n>`).
+    pub fn general_lane(&self, n: usize) -> String {
+        if n <= 1 {
+            self.investigate.clone()
+        } else {
+            format!("{}:{}", self.investigate, general_lane_slug(n))
+        }
+    }
+
+    /// JIDs of every general investigation lane, lane 1 first.
+    pub fn general_lanes(&self) -> Vec<String> {
+        (1..=MAX_GENERAL_INVESTIGATION_LANES)
+            .map(|n| self.general_lane(n))
+            .collect()
+    }
+
+    /// Whether `jid` is a general investigation lane or a specialist's.
     pub fn is_investigation_lane(&self, jid: &str) -> bool {
         jid == self.investigate
             || jid
                 .strip_prefix(self.investigate.as_str())
                 .and_then(|rest| rest.strip_prefix(':'))
-                .is_some_and(|slug| Specialist::ALL.iter().any(|s| s.slug() == slug))
+                .is_some_and(|slug| {
+                    Specialist::ALL.iter().any(|s| s.slug() == slug)
+                        || (2..=MAX_GENERAL_INVESTIGATION_LANES)
+                            .any(|n| general_lane_slug(n) == slug)
+                })
     }
 
     /// The base lane and every `<base>:` sub-lane.
@@ -990,5 +1024,23 @@ mod tests {
         assert!(!l.is_investigation_lane("http:copilot:investigatephishing"));
         assert!(!l.is_investigation_lane("http:copilot"));
         assert!(!l.is_investigation_lane("http:copilot:u:investigate"));
+        // Further general lanes hang below it as well; lane 1 is the plain one.
+        assert_eq!(l.general_lane(1), INVESTIGATE_JID);
+        assert_eq!(l.general_lane(0), INVESTIGATE_JID);
+        assert_eq!(l.general_lane(2), "http:copilot:investigate:general-2");
+        assert_eq!(l.general_lanes().len(), MAX_GENERAL_INVESTIGATION_LANES);
+        assert_eq!(l.general_lanes()[0], INVESTIGATE_JID);
+        for n in 2..=MAX_GENERAL_INVESTIGATION_LANES {
+            let jid = l.general_lane(n);
+            assert!(l.owns(&jid));
+            assert!(!l.is_user_lane(&jid));
+            assert!(l.is_investigation_lane(&jid), "{jid}");
+        }
+        assert!(!l.is_investigation_lane("http:copilot:investigate:general-1"));
+        assert!(!l.is_investigation_lane(&format!(
+            "http:copilot:investigate:general-{}",
+            MAX_GENERAL_INVESTIGATION_LANES + 1
+        )));
+        assert!(!l.is_investigation_lane("http:copilot:investigate:general-x"));
     }
 }

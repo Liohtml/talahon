@@ -270,6 +270,20 @@ impl HttpState {
         };
         s.register_lane(&s.lanes.investigate, investigate.clone(), true)
             .await;
+        // Further general lanes: the investigation lane again with a session
+        // of its own (queue, state directory, reports), so that several
+        // alerts can be worked on at once. All of them are registered;
+        // `COPILOT_INVESTIGATION_LANES` only decides how many get new work.
+        for n in 2..=crate::lanes::MAX_GENERAL_INVESTIGATION_LANES {
+            let key = crate::config::general_session_key(n);
+            let lane = RegisteredGroup {
+                name: format!("{} {n}", investigate.name),
+                session_key: Some(key.clone()),
+                ipc_key: Some(key),
+                ..investigate.clone()
+            };
+            s.register_lane(&s.lanes.general_lane(n), lane, true).await;
+        }
         // Specialists: the investigation lane again, each with its own
         // session (and so its own queue, state directory and reports) and
         // a tool selection of its own.
@@ -416,7 +430,9 @@ impl Shared {
     }
 
     pub(crate) fn investigation_lane_jids(&self) -> Vec<String> {
-        std::iter::once(self.lanes.investigate.clone())
+        self.lanes
+            .general_lanes()
+            .into_iter()
             .chain(
                 Specialist::ALL
                     .iter()
@@ -1067,6 +1083,37 @@ fn parse_investigation_request(obj: &Map<String, Value>) -> Result<Investigation
     })
 }
 
+/// The general investigation lane a new alert without a specialist goes to:
+/// of the first `COPILOT_INVESTIGATION_LANES` lanes the one with the fewest
+/// open (queued or running) investigation jobs, the lowest number on a tie.
+/// With one lane, or when the jobs cannot be read, the investigation lane.
+async fn least_busy_general_lane(s: &Shared) -> String {
+    // Only registered lanes, whatever the setting says.
+    let lanes: Vec<String> = s
+        .lanes
+        .general_lanes()
+        .into_iter()
+        .take(s.config.investigation_lanes)
+        .collect();
+    if lanes.len() <= 1 {
+        return s.lanes.investigate.clone();
+    }
+    let folder = s.config.group_folder.clone();
+    let jids = lanes.clone();
+    let counts = match run_blocking(&s.store, move |st| st.active_task_counts(&folder, &jids)).await
+    {
+        Ok(counts) => counts,
+        Err(e) => {
+            tracing::warn!(err = %e, "investigation lane choice: could not read the queue");
+            return s.lanes.investigate.clone();
+        }
+    };
+    lanes
+        .into_iter()
+        .min_by_key(|jid| counts.get(jid).copied().unwrap_or(0))
+        .unwrap_or_else(|| s.lanes.investigate.clone())
+}
+
 async fn investigate_handler(
     State(st): State<HttpState>,
     ClientIp(ip): ClientIp,
@@ -1152,10 +1199,10 @@ async fn investigate_handler(
     let mut req = req;
     req.specialist = req.specialist.filter(|sp| s.config.specialist_enabled(*sp));
     let specialist = req.specialist;
-    let lane = specialist.map_or_else(
-        || s.lanes.investigate.clone(),
-        |sp| s.lanes.specialist_lane(sp),
-    );
+    let lane = match specialist {
+        Some(sp) => s.lanes.specialist_lane(sp),
+        None => least_busy_general_lane(s).await,
+    };
     let id = job_id(req.alert_id, s.next_job_millis(now));
     let prompt = investigation_prompt(&req, &id);
     let task = investigation_task(
@@ -1194,6 +1241,7 @@ async fn investigate_handler(
             "triggered_by": req.triggered_by,
             "template_override": req.template_override,
             "specialist": specialist.map(Specialist::slug),
+            "lane": lane,
         }),
     );
     tracing::info!(
@@ -1203,6 +1251,7 @@ async fn investigate_handler(
         triggered_by = %req.triggered_by,
         template_override = ?req.template_override,
         specialist = specialist.map_or("general", Specialist::slug),
+        lane = %lane,
         "HTTP channel: investigation queued"
     );
     Ok((
