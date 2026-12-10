@@ -354,7 +354,7 @@ Call these tools in order:
    mcp__copilot__UpdateAiAnalystJobTool(job_id=<id>, status="completed", template_used=<template key or null>)
    ```
 
-4. **Write findings to MemPalace** — builds institutional knowledge for future investigations:
+4. **Write findings to MemPalace** — builds institutional knowledge for future investigations. One attempt per call: if a MemPalace call fails or times out, skip it and go on (never retry it, never write that content into `MEMORY.md` instead):
 
    ```
    # Store the investigation summary as a searchable drawer
@@ -576,11 +576,13 @@ All persistent knowledge is stored in **MemPalace** — do not update this AGENT
 
 **At the start of every investigation**, query MemPalace before touching the SIEM (Step 0.5 in the workflow above). Knowledge written during one investigation is automatically available in all future ones.
 
-This AGENT.md is read-only operator configuration. Customer knowledge goes to MemPalace; per-alert findings go to the CoPilot report.
+This AGENT.md is read-only operator configuration. Customer knowledge goes to MemPalace; per-alert findings go to the CoPilot report. If a MemPalace write fails or times out, skip it: never put that content into `MEMORY.md` instead.
 
 **`/workspace/group/MEMORY.md` is not a case log (operator rule 2026-12-09).** Every line of it is loaded into every future run, and only its first 32 KiB is read at all.
-- Do NOT append per-alert narratives, evidence, timelines or IOC lists there.
+- Never add a line per alert: no "recent cases" list, no entry that exists only to record that an alert was investigated. Also no per-alert narratives, evidence, timelines or IOC lists.
 - Change it only when a durable fact changes: an operator rule, an open item opened or closed, a new resolved alert class. At most one line (~200 characters) per change, newest first, in the matching section.
+- An open item is something IT or the operator still has to act on or confirm, for a subject that has no open item yet. A further alert on a subject (host, account, wave) that already has an open item changes nothing: do not add its alert number there.
+- Another firing of a known wave or alert class, twins and duplicates are not a change: leave the file as it is (the CoPilot report is the record).
 - Keep the file under 25 KB. If it is larger, shorten or drop the oldest closed items instead of adding.
 - Keep the operator decisions at the top of the file as they are.
 

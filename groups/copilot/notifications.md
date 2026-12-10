@@ -1,6 +1,6 @@
 # Post-investigation notification fan-out
 
-**Audience:** the SOC agent (Talahon), reading this after report write-back.
+**Audience:** the SOC agent (Talahon), reading this after de-anonymizing the report fields (6a) and before the report write-back (6b).
 **Trigger:** every investigation, right after 6a and before 6b's write-back.
 **Mandatory:** call it after every investigation (AGENT.md step 6d) —
 every verdict and severity. **Failure mode:** do **not** fail the
@@ -163,8 +163,8 @@ After completing investigation for alert 147 (customer 00001, severity
 Critical):
 
 ```
-# Step 6b already wrote the report via SubmitAiAnalystReportTool —
-# alert_id 147, severity Critical, etc.
+# Step 6a de-anonymized the report fields; the report is NOT submitted yet —
+# 6b (SubmitAiAnalystReportTool) comes after this call and carries its outcome.
 
 # Step 6d — fan out via copilot-mcp:
 mcp__copilot__DispatchNotificationsTool({
