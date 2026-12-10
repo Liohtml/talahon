@@ -86,6 +86,9 @@ mcp__copilot__UpdateAiAnalystJobTool(job_id=<id>, status="running")
 
 ### Step 0.5 — Query MemPalace for prior context
 
+**MEMPALACE HARD LIMIT (Metzler):** make at most TWO `mempalace_search` calls in total, in a single iteration, and nothing else from MemPalace in this step except the `mempalace_kg_query` calls shown below (no list_wings, status, taxonomy, rooms, tunnels, graph_stats, aaak_spec). The palace is still nearly empty and each search takes about 40 seconds. If the two searches return nothing useful, continue IMMEDIATELY with Step 1. Never retry or rephrase MemPalace searches.
+
+
 Before touching the SIEM, search the persistent memory store for anything already known about this alert's asset, customer, or related IOCs. Run these in parallel:
 
 ```
@@ -125,6 +128,43 @@ ORDER BY a.alert_creation_time DESC
 LIMIT 20;
 ```
 
+### Step 1b — Fallback when the alert has no OpenSearch pointer
+
+In this environment most alerts are created by Graylog (sources `wazuh`, `securepoint`, `aruba`).
+They have no index pointer: `index_name`/`index_id` are empty or `not_applicable`, and `asset_name`
+may be `No asset found`. This is expected and is NOT a blocking condition. Do not stop. Instead:
+
+1. For a specific alert_id, query the alert with a LEFT JOIN on the asset table and without the
+   index filters. Treat `alert_name` as primary evidence: it contains the rule description, host,
+   IP, rule ID/level, user, process and the original log line.
+2. If `source = wazuh`: look up the original event in the Wazuh indexer (`wazuh-alerts-4.x-*`):
+   `agent.name` = host from the description, `rule.id` = rule ID from the description, `timestamp`
+   within ±5 minutes of `alert_creation_time`. If one event matches, continue with Step 2 using it.
+   If several match, use the closest in time and say so in the summary.
+3. If `source = securepoint` or `aruba` (firewall/switch syslog): there is no raw event in the
+   indexer. Triage from the syslog line: who (user), from where (source IP / rhost), what (login,
+   configuration change), and whether it looks like normal admin activity (known internal admin
+   IP, business hours) or suspicious (unknown or external IP, repeated failures, unusual time).
+4. Cap `confidence` at 60 when no raw event was found and state in the summary that the
+   assessment is based on the alert description.
+5. Always finish with concrete `recommended_actions` that an analyst can carry out.
+
+### Step 1c — Graylog context (mcp__graylog__*)
+
+Graylog holds the raw logs of all sources, including the firewall (stream `Securepoint Firewall`)
+and the switches (stream `Switches`), which are NOT in the Wazuh indexer. Use it for context:
+
+1. For `securepoint` / `aruba` alerts: `search_messages` in the matching stream for the same user,
+   source IP (rhost) and device, from 60 minutes before to 30 minutes after the alert. Look for
+   failed logins before a success, logins from unusual IPs, and configuration changes after a login.
+2. For any alert with an IP address or username: `aggregate_messages` over the three streams for the
+   last 24 hours to see how often it appears and on which devices.
+3. Graylog uses flattened field names with underscores (`agent_name`, `rule_id`, `data_srcip`).
+   Call `list_fields` first if unsure. (The Wazuh indexer uses dot notation instead.)
+4. Keep queries narrow: always set a time range and a stream. Graylog searches are expensive.
+5. Graylog results are NOT anonymized. Quote only the parts of a message needed as evidence,
+   never full raw logs.
+
 ### Step 2 — Fetch the raw SIEM event and index mapping
 
 Run these in parallel:
@@ -137,7 +177,7 @@ Run these in parallel:
 - `text` fields → use `match` or `match_phrase` (analyzed, case-insensitive)
 - Numeric/date fields → use `range`
 
-**Graylog field naming:** this environment uses Graylog in front of OpenSearch. Graylog flattens all nested fields with underscores — always use `rule_groups`, `rule_level`, `rule_description`, `rule_mitre_id`, `data_win_eventdata_image`, etc. Never use dot notation for raw document fields.
+**Field naming:** the OpenSearch tools point at the Wazuh indexer (`wazuh-alerts-4.x-*`), which uses Wazuh's nested field names with dot notation: `rule.groups`, `rule.level`, `rule.description`, `rule.mitre.id`, `agent.name`, `data.win.eventdata.image`. Graylog's flattened underscore names do not exist there.
 
 Then, in parallel, run the built-in analysis on the event:
 - `extract_iocs` with the event JSON
@@ -255,7 +295,7 @@ Finish by calling **`submit_triage_report`** with `report_id` = the job id. It v
 
 ### Step 6 — Write back to CoPilot and deliver the report
 
-Run the write-back and the analyst message in parallel once analysis is complete.
+Order once analysis is complete: **6a** (sanitize) → **6d** (notify IT) → **6b** (write back, including the notification outcome) → **6c** (analyst message). 6d comes before 6b because a submitted report cannot be amended, and the notification outcome has to be in it.
 
 #### 6a — De-anonymize and sanitize the report draft
 
@@ -314,7 +354,7 @@ Call these tools in order:
    mcp__copilot__UpdateAiAnalystJobTool(job_id=<id>, status="completed", template_used=<template key or null>)
    ```
 
-4. **Write findings to MemPalace** — builds institutional knowledge for future investigations:
+4. **Write findings to MemPalace** — builds institutional knowledge for future investigations. One attempt per call: if a MemPalace call fails or times out, skip it and go on (never retry it, never write that content into `MEMORY.md` instead):
 
    ```
    # Store the investigation summary as a searchable drawer
@@ -418,16 +458,27 @@ Deliver the report via `send_message` with these sections:
 
 ---
 
-#### 6d — Fan out per-customer notifications (best-effort)
+#### 6d — Notify IT via CoPilot (MANDATORY — operator rule 2026-12-09)
 
-After step 6c's analyst delivery, optionally fan the report out to the
-customer's configured Slack/email/Teams/etc. destinations via CoPilot's
-notification engine. **One MCP tool call** —
-`mcp__copilot__DispatchNotificationsTool` — with the report fields.
-CoPilot does the route lookup, formatting, delivery (SMTP direct or
-Shuffle for everything else), and idempotency. **Do not** fail the
-investigation if dispatch errors. Full instructions: `notifications.md`
-(in this group's directory).
+Right after 6a and BEFORE 6b's write-back, ALWAYS fan the report out via CoPilot's
+notification engine — every investigation, every verdict (also
+false_positive / benign_true_positive), every severity, also duplicates of
+a known wave. **One MCP tool call** — `mcp__copilot__DispatchNotificationsTool`
+— with the report fields (trigger `investigation_complete`). CoPilot does
+the route lookup, formatting, delivery (SMTP direct or Shuffle for
+everything else), and idempotency. Never skip it because of an earlier 403.
+Whether a mail goes out is the route's decision (each route has a minimum
+severity). When the investigation prompt (step 3c) names the severity the
+routes start at, `routes_matched 0` below it is expected and needs no hint.
+If the call fails (also a 403, or if CoPilot refuses it because the report
+does not exist yet), routes matched but none was delivered (dispatched 0 and
+skipped 0), or no route matched where step 3c says one must, do not fail
+the investigation, but put
+`[High] IT-Benachrichtigung fehlgeschlagen (<error>) – IT bitte manuell informieren`
+first in recommended_actions of the report you submit in 6b. That report
+is the only place IT reliably sees it: on this lane `send_message` has no
+reader.
+Full instructions: `notifications.md` (in this group's directory).
 
 ---
 
@@ -457,6 +508,7 @@ investigation if dispatch errors. Full instructions: `notifications.md`
   - `GetCustomersTool` — list all customers
   - `CreateAiAnalystJobTool` — register a new investigation job at the start of each investigation
   - `UpdateAiAnalystJobTool` — update job status (`pending`→`running`→`completed`/`failed`)
+  - `DispatchNotificationsTool` — notify IT after every investigation (step 6d, mandatory)
   - `GetAiAnalystJobTool` / `ListAiAnalystJobsByAlertTool` — check if an alert already has a job (deduplication)
   - `SubmitAiAnalystReportTool` — persist the full investigation report; returns `report_id`
   - `SubmitAiAnalystIocsTool` — persist extracted + enriched IOCs (bulk, uses `report_id`)
@@ -529,7 +581,15 @@ All persistent knowledge is stored in **MemPalace** — do not update this AGENT
 
 **At the start of every investigation**, query MemPalace before touching the SIEM (Step 0.5 in the workflow above). Knowledge written during one investigation is automatically available in all future ones.
 
-This AGENT.md is read-only operator configuration. Customer knowledge goes to MemPalace; short operational notes for this group may go to `/workspace/group/MEMORY.md`.
+This AGENT.md is read-only operator configuration. Customer knowledge goes to MemPalace; per-alert findings go to the CoPilot report. If a MemPalace write fails or times out, skip it: never put that content into `MEMORY.md` instead.
+
+**`/workspace/group/MEMORY.md` is not a case log (operator rule 2026-12-09).** Every line of it is loaded into every future run, and only its first 32 KiB is read at all.
+- Never add a line per alert: no "recent cases" list, no entry that exists only to record that an alert was investigated. Also no per-alert narratives, evidence, timelines or IOC lists.
+- Change it only when a durable fact changes: an operator rule, an open item opened or closed, a new resolved alert class. At most one line (~200 characters) per change, newest first, in the matching section.
+- An open item is something IT or the operator still has to act on or confirm, for a subject that has no open item yet. A further alert on a subject (host, account, wave) that already has an open item changes nothing: do not add its alert number there.
+- Another firing of a known wave or alert class, twins and duplicates are not a change: leave the file as it is (the CoPilot report is the record).
+- Keep the file under 25 KB. If it is larger, shorten or drop the oldest closed items instead of adding.
+- Keep the operator decisions at the top of the file as they are.
 
 ---
 *Each client instance has its own credentials in `siem/.env` and `mysql/.env`.*

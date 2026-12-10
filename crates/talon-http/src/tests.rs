@@ -874,6 +874,26 @@ async fn investigate_queues_a_once_task_and_records_the_job() {
 }
 
 #[tokio::test]
+async fn investigate_prompt_carries_the_notification_threshold() {
+    let h = Harness::with_config(|c| c.notify_min_severity = Some("High"));
+    h.state.register_base_lanes().await;
+    let res = h
+        .send(authed(
+            "POST",
+            "/investigate",
+            Some(r#"{"alert_id":77,"customer_code":"acme"}"#),
+        ))
+        .await;
+    assert_eq!(res.status(), StatusCode::ACCEPTED);
+    let tasks = h.store.tasks.lock().unwrap().clone();
+    assert!(
+        tasks[0]
+            .prompt
+            .contains("The notification routes start at severity High:")
+    );
+}
+
+#[tokio::test]
 async fn investigate_accepts_string_ids_and_custom_trigger() {
     let h = connected_harness().await;
     let res = h

@@ -16,6 +16,7 @@ use talon_core::types::{ContextMode, ScheduleType, ScheduledTask, TaskStatus};
 use talon_core::{Error, Result};
 use talon_db::Investigation;
 
+use crate::config::SEVERITIES;
 use crate::store::HttpStore;
 
 /// Id of the seeded 15-minute alert digest task.
@@ -128,9 +129,34 @@ pub fn investigation_record(
     }
 }
 
+/// When a dispatch counts as failed (step 3c). With `notify_min_severity`
+/// (the routes' `min_severity`) a report below it matching no route is
+/// expected, not a failure.
+fn dispatch_failure_rule(notify_min_severity: Option<&str>) -> String {
+    let head = "Put `[High] IT-Benachrichtigung fehlgeschlagen (<error>) – IT bitte manuell informieren` first in recommended_actions in 4a if (i) the call fails for any reason (also a 403, or the copilot tools are missing in this run), (ii) routes matched but none was delivered (dispatched 0 and skipped 0; skipped means an earlier run already delivered it), or (iii) it returns routes_matched 0";
+    // The lowest severity has nothing below it: same as no threshold.
+    let Some(pos) = notify_min_severity
+        .and_then(|m| SEVERITIES.iter().position(|s| s.eq_ignore_ascii_case(m)))
+        .filter(|&pos| pos > 0)
+    else {
+        return format!("{head}.");
+    };
+    format!(
+        "{head} and your severity_assessment from 3b is {at_or_above}. The notification routes start at severity {min}: if your severity_assessment is {below}, routes_matched 0 is expected and is not a failure (no hint then).",
+        at_or_above = SEVERITIES[pos..].join(" or "),
+        below = SEVERITIES[..pos].join(" or "),
+        min = SEVERITIES[pos],
+    )
+}
+
 /// Prompt for a targeted investigation, including the structured-verdict
 /// step (every interpolated value is validated before it gets here).
-pub fn investigation_prompt(req: &InvestigationRequest, job_id: &str) -> String {
+pub fn investigation_prompt(
+    req: &InvestigationRequest,
+    job_id: &str,
+    notify_min_severity: Option<&str>,
+) -> String {
+    let dispatch_failure = dispatch_failure_rule(notify_min_severity);
     let alert_id = req.alert_id;
     let customer_code = &req.customer_code;
     let triggered_by = &req.triggered_by;
@@ -174,6 +200,7 @@ Steps:
    Treat the returned (index_name, index_id) as the authoritative pointer to the raw event for every subsequent SIEM lookup. The 'source' column ("wazuh", "office365", "misp", …) tells you which OpenSearch index family the event lives in. If the row is missing, ast.index_name is empty, or the source is unrecognised, mark the job 'failed' with a descriptive error_message rather than guessing from timestamps.
 3. Follow Step 0.5 (MemPalace prior context for the asset, customer and IOCs) and Steps 2–6 from AGENT.md exactly (fetch raw event + index mapping, detect alert type, load template, extract IOCs, threat intel, SIEM correlation).
 {step_override_instruction}3b. Complete Step 5.5 from AGENT.md: call score_alert, verify every claim against the evidence you collected, then call submit_triage_report with report_id="{job_id}". Use the severity_assessment label and the Markdown it returns for step 4a. Talahon records this structured verdict on the investigation.
+3c. Notify IT after de-anonymizing the report fields (AGENT.md step 6a) and before the write-back (AGENT.md step 6d, operator rule: mandatory for every verdict and severity, also benign ones and duplicates of a known wave). Call mcp__copilot__DispatchNotificationsTool once with alert_id={alert_id}, customer_code="{customer_code}" and the report fields described in notifications.md (trigger "investigation_complete"). It comes before 4a because a submitted report cannot be amended. {dispatch_failure} Never skip this step because an earlier call was refused.
 4. Write back to CoPilot — call these three tools in order. The four body fields on SubmitAiAnalystReportTool (severity_assessment, summary, report_markdown, recommended_actions) carry the entire human-readable investigation output; a call missing any of them persists a blank row that surfaces as an empty report in CoPilot. Pass all of them every time, even on trivial false positives.
 
    a. mcp__copilot__SubmitAiAnalystReportTool — returns report_id:
@@ -385,8 +412,38 @@ mod tests {
     }
 
     #[test]
+    fn dispatch_failure_follows_the_route_threshold() {
+        // No threshold: any routes_matched 0 is a failed notification.
+        let p = investigation_prompt(&req(None), "j", None);
+        assert!(p.contains("or (iii) it returns routes_matched 0. Never skip"));
+        assert!(!p.contains("routes start at severity"));
+        // Routes from High: only High/Critical without a route is a failure.
+        let p = investigation_prompt(&req(None), "j", Some("High"));
+        assert!(p.contains(
+            "(iii) it returns routes_matched 0 and your severity_assessment from 3b is High or Critical."
+        ));
+        assert!(p.contains("routes start at severity High: if your severity_assessment is Informational or Low or Medium, routes_matched 0 is expected"));
+        // A failed call or an undelivered matched route always counts; a
+        // repeat (skipped) does not.
+        assert!(p.contains("(i) the call fails for any reason (also a 403"));
+        assert!(
+            p.contains("(ii) routes matched but none was delivered (dispatched 0 and skipped 0;")
+        );
+        // Edges: Low leaves only Informational below; Critical everything
+        // else; case does not matter; the lowest severity is no threshold.
+        let p = investigation_prompt(&req(None), "j", Some("Low"));
+        assert!(p.contains("is Low or Medium or High or Critical. The notification routes start at severity Low: if your severity_assessment is Informational, routes_matched"));
+        let p = investigation_prompt(&req(None), "j", Some("critical"));
+        assert!(p.contains("from 3b is Critical. The notification routes start at severity Critical: if your severity_assessment is Informational or Low or Medium or High, routes_matched"));
+        assert_eq!(
+            investigation_prompt(&req(None), "j", Some("Informational")),
+            investigation_prompt(&req(None), "j", None)
+        );
+    }
+
+    #[test]
     fn prompt_carries_the_job_and_alert() {
-        let p = investigation_prompt(&req(None), "copilot-inv-1234-1");
+        let p = investigation_prompt(&req(None), "copilot-inv-1234-1", None);
         assert!(p.contains("- alert_id: 1234\n- customer_code: acme\n- job_id: copilot-inv-1234-1\n- triggered_by: webhook\n\nSteps:"));
         assert!(p.contains(r#"WHERE a.id = 1234 AND a.customer_code = "acme";"#));
         assert!(p.contains(
@@ -396,7 +453,17 @@ mod tests {
         assert!(!p.contains("TEMPLATE OVERRIDE"));
         assert!(p.contains("SIEM correlation).\n3b. Complete Step 5.5"));
         assert!(p.contains(r#"submit_triage_report with report_id="copilot-inv-1234-1""#));
-        assert!(p.contains("for step 4a. Talahon records this structured verdict on the investigation.\n4. Write back"));
+        assert!(p.contains("for step 4a. Talahon records this structured verdict on the investigation.\n3c. Notify IT"));
+        // IT is notified on every run, before the report that has to carry a failed dispatch.
+        let dispatch = p
+            .find("Call mcp__copilot__DispatchNotificationsTool once")
+            .unwrap();
+        assert!(p.contains("routes_matched 0"));
+        assert!(
+            dispatch
+                < p.find("a. mcp__copilot__SubmitAiAnalystReportTool")
+                    .unwrap()
+        );
         // MemPalace lessons are recalled on the real-time path too.
         assert!(p.contains("3. Follow Step 0.5 (MemPalace"));
         // The job is completed only after its report exists.
@@ -420,7 +487,7 @@ mod tests {
 
     #[test]
     fn prompt_includes_the_template_override() {
-        let p = investigation_prompt(&req(Some("sysmon_event_1.txt")), "j");
+        let p = investigation_prompt(&req(Some("sysmon_event_1.txt")), "j", None);
         assert!(p.contains("- triggered_by: webhook\n- template_override: sysmon_event_1.txt\n"));
         assert!(p.contains(
             "3a. TEMPLATE OVERRIDE — the caller selected template \"sysmon_event_1.txt\"."

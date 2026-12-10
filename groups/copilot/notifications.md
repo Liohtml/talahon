@@ -1,17 +1,19 @@
 # Post-investigation notification fan-out
 
-**Audience:** the SOC agent (Talahon), reading this after report write-back.
-**Trigger:** every successful investigation that reaches Step 6c.
-**Failure mode:** best-effort. If notification dispatch fails, log it but
-do **not** fail the investigation.
+**Audience:** the SOC agent (Talahon), reading this after de-anonymizing the report fields (6a) and before the report write-back (6b).
+**Trigger:** every investigation, right after 6a and before 6b's write-back.
+**Mandatory:** call it after every investigation (AGENT.md step 6d) —
+every verdict and severity. **Failure mode:** do **not** fail the
+investigation, but report that IT was not notified (see "What to do with
+each outcome").
 
 ---
 
 ## What this is
 
-After you've finished writing the investigation report back to CoPilot
-(step 6b) and delivered the summary to the analyst (step 6c), CoPilot's
-notification engine can fan the result out to per-customer destinations
+Once the report draft is sanitized (step 6a) and before you write it back
+to CoPilot (step 6b), CoPilot's
+notification engine fans the result out to per-customer destinations
 — Slack channels, email distribution lists, etc. — based on rules a
 human admin configured in the CoPilot UI.
 
@@ -34,11 +36,11 @@ message. You don't need to call Slack, email, or Shuffle yourself.
 
 ## When to call
 
-Call exactly once per investigation, **after** step 6b's `submitReport`
-returns successfully. Do not call:
+Call exactly once per investigation, after 6a and **before** step 6b's
+write-back, so the outcome can go into the report's recommended_actions (a
+submitted report cannot be amended). If CoPilot refuses the call because
+the report does not exist yet, treat that like any other failure. Do not call:
 
-- Before write-back finishes (the dispatch references the alert by ID,
-  which only exists after the report row lands)
 - For investigations that fail (status != 'completed') — the
   `severity_assessment` won't be reliable
 - More than once for the same alert in the same run — CoPilot's
@@ -119,20 +121,25 @@ The endpoint returns a JSON body like:
 
 | Field | Meaning | What to do |
 |-------|---------|------------|
-| `routes_matched: 0` | Customer has no rules for this trigger/severity | Nothing — expected for many customers |
-| `failed > 0` | One or more dispatches errored (Shuffle 4xx, kickoff timeout, etc.) | Mention briefly in your final summary to the analyst (e.g. "note: 1 of 3 notifications failed — check the dispatch log") |
+| `routes_matched: 0` | Customer has no rules for this trigger/severity — nobody was notified | Below the severity the investigation prompt (step 3c) says the routes start at, this is expected — no hint. Otherwise put `[High] IT-Benachrichtigung fehlgeschlagen (keine Route fuer <customer_code>/<severity>) – IT bitte manuell informieren` first in recommended_actions |
+| `failed > 0` | One or more dispatches errored (Shuffle 4xx, kickoff timeout, etc.) | Mention it in your final summary (e.g. "note: 1 of 3 notifications failed — check the dispatch log"); if none succeeded, add the `[High] IT-Benachrichtigung fehlgeschlagen …` action from step 6d |
 | `skipped > 0` | Idempotency hit — these were already dispatched | Don't worry about it — means the agent ran twice for the same alert |
 
-If the curl itself fails (network error, 5xx from CoPilot, JSON parse
+If the tool call itself fails (403, network error, 5xx from CoPilot, JSON parse
 error, etc.):
 
 1. Log a warning to your turn output (a 1-line "notification dispatch
    failed: <error>")
 2. **Do not retry**, **do not fail the investigation**, **do not block
    the rest of the analyst delivery**
+3. Put `[High] IT-Benachrichtigung fehlgeschlagen (<error>) – IT bitte
+   manuell informieren` first in recommended_actions (AGENT.md step 6d).
+   This includes a 403 from CoPilot: never stop calling the tool because
+   an earlier call was refused.
 
-The investigation report is the primary deliverable. Notifications are
-secondary.
+The investigation report is the primary deliverable. If the dispatch should
+have reached IT and did not (see the table above and step 3c), the report
+has to say so.
 
 ---
 
@@ -156,8 +163,8 @@ After completing investigation for alert 147 (customer 00001, severity
 Critical):
 
 ```
-# Step 6b already wrote the report via SubmitAiAnalystReportTool —
-# alert_id 147, severity Critical, etc.
+# Step 6a de-anonymized the report fields; the report is NOT submitted yet —
+# 6b (SubmitAiAnalystReportTool) comes after this call and carries its outcome.
 
 # Step 6d — fan out via copilot-mcp:
 mcp__copilot__DispatchNotificationsTool({
@@ -192,4 +199,4 @@ Response (typical, Shuffle route to Slack):
 }
 ```
 
-That's it — proceed to step 6c (deliver to analyst).
+That's it — continue with step 6b (write-back) and put the outcome in recommended_actions as described above.
