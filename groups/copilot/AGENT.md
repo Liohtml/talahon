@@ -86,7 +86,7 @@ mcp__copilot__UpdateAiAnalystJobTool(job_id=<id>, status="running")
 
 ### Step 0.5 — Query MemPalace for prior context
 
-**MEMPALACE HARD LIMIT (Metzler):** make at most TWO `mempalace_search` calls in total, in a single iteration, and nothing else from MemPalace in this step (no list_wings, status, taxonomy, rooms, tunnels, graph_stats, aaak_spec). The palace is still nearly empty and each search takes about 40 seconds. If the two searches return nothing useful, continue IMMEDIATELY with Step 1. Never retry or rephrase MemPalace searches.
+**MEMPALACE HARD LIMIT (Metzler):** make at most TWO `mempalace_search` calls in total, in a single iteration, and nothing else from MemPalace in this step except the `mempalace_kg_query` calls shown below (no list_wings, status, taxonomy, rooms, tunnels, graph_stats, aaak_spec). The palace is still nearly empty and each search takes about 40 seconds. If the two searches return nothing useful, continue IMMEDIATELY with Step 1. Never retry or rephrase MemPalace searches.
 
 
 Before touching the SIEM, search the persistent memory store for anything already known about this alert's asset, customer, or related IOCs. Run these in parallel:
@@ -295,7 +295,7 @@ Finish by calling **`submit_triage_report`** with `report_id` = the job id. It v
 
 ### Step 6 — Write back to CoPilot and deliver the report
 
-Run the write-back and the analyst message in parallel once analysis is complete.
+Order once analysis is complete: **6a** (sanitize) → **6d** (notify IT) → **6b** (write back, including the notification outcome) → **6c** (analyst message). 6d comes before 6b because a submitted report cannot be amended, and the notification outcome has to be in it.
 
 #### 6a — De-anonymize and sanitize the report draft
 
@@ -460,16 +460,19 @@ Deliver the report via `send_message` with these sections:
 
 #### 6d — Notify IT via CoPilot (MANDATORY — operator rule 2026-12-09)
 
-After step 6c's analyst delivery, ALWAYS fan the report out via CoPilot's
+Right after 6a and BEFORE 6b's write-back, ALWAYS fan the report out via CoPilot's
 notification engine — every investigation, every verdict (also
 false_positive / benign_true_positive), every severity, also duplicates of
 a known wave. **One MCP tool call** — `mcp__copilot__DispatchNotificationsTool`
 — with the report fields (trigger `investigation_complete`). CoPilot does
 the route lookup, formatting, delivery (SMTP direct or Shuffle for
 everything else), and idempotency. Never skip it because of an earlier 403.
-If it fails, do not fail the investigation, but put
+If it fails (also if CoPilot refuses it because the report does not exist
+yet) or no route matched, do not fail the investigation, but put
 `[High] IT-Benachrichtigung fehlgeschlagen (<error>) – IT bitte manuell informieren`
-first in recommended_actions and mention it in the final message.
+first in recommended_actions of the report you submit in 6b. That report
+is the only place IT reliably sees it: on this lane `send_message` has no
+reader.
 Full instructions: `notifications.md` (in this group's directory).
 
 ---
@@ -500,6 +503,7 @@ Full instructions: `notifications.md` (in this group's directory).
   - `GetCustomersTool` — list all customers
   - `CreateAiAnalystJobTool` — register a new investigation job at the start of each investigation
   - `UpdateAiAnalystJobTool` — update job status (`pending`→`running`→`completed`/`failed`)
+  - `DispatchNotificationsTool` — notify IT after every investigation (step 6d, mandatory)
   - `GetAiAnalystJobTool` / `ListAiAnalystJobsByAlertTool` — check if an alert already has a job (deduplication)
   - `SubmitAiAnalystReportTool` — persist the full investigation report; returns `report_id`
   - `SubmitAiAnalystIocsTool` — persist extracted + enriched IOCs (bulk, uses `report_id`)
@@ -578,7 +582,7 @@ This AGENT.md is read-only operator configuration. Customer knowledge goes to Me
 - Do NOT append per-alert narratives, evidence, timelines or IOC lists there.
 - Change it only when a durable fact changes: an operator rule, an open item opened or closed, a new resolved alert class. At most one line (~200 characters) per change, newest first, in the matching section.
 - Keep the file under 25 KB. If it is larger, shorten or drop the oldest closed items instead of adding.
-- Never remove or rewrite the "STANDING RULES" section.
+- Keep the operator decisions at the top of the file as they are.
 
 ---
 *Each client instance has its own credentials in `siem/.env` and `mysql/.env`.*
