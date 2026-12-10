@@ -630,6 +630,13 @@ registered whatever the setting, so a job queued before the setting was
 lowered still runs. The lanes share the group directory, so two
 investigations can edit `MEMORY.md` at the same time; keep entries short.
 
+**Starts are spaced.** Two containers starting in the same moment each start
+all their MCP servers at once. On a 4-CPU host this left the CoPilot,
+OpenSearch, Wazuh and Velociraptor servers unavailable for the whole run, so
+the investigation was never written back. Talahon therefore waits
+`CONTAINER_START_SPACING_SECS` (default 30, `0` = off) between two container
+starts; a burst starts one container per gap.
+
 **Parallel work needs capacity.** Each lane runs one investigation at a time,
 so up to nine can run at once (plus chats). The model server has to serve
 that many requests in parallel, and its context window is shared between
