@@ -86,6 +86,9 @@ mcp__copilot__UpdateAiAnalystJobTool(job_id=<id>, status="running")
 
 ### Step 0.5 — Query MemPalace for prior context
 
+**MEMPALACE HARD LIMIT (Metzler):** make at most TWO `mempalace_search` calls in total, in a single iteration, and nothing else from MemPalace in this step (no list_wings, status, taxonomy, rooms, tunnels, graph_stats, aaak_spec). The palace is still nearly empty and each search takes about 40 seconds. If the two searches return nothing useful, continue IMMEDIATELY with Step 1. Never retry or rephrase MemPalace searches.
+
+
 Before touching the SIEM, search the persistent memory store for anything already known about this alert's asset, customer, or related IOCs. Run these in parallel:
 
 ```
@@ -125,6 +128,43 @@ ORDER BY a.alert_creation_time DESC
 LIMIT 20;
 ```
 
+### Step 1b — Fallback when the alert has no OpenSearch pointer
+
+In this environment most alerts are created by Graylog (sources `wazuh`, `securepoint`, `aruba`).
+They have no index pointer: `index_name`/`index_id` are empty or `not_applicable`, and `asset_name`
+may be `No asset found`. This is expected and is NOT a blocking condition. Do not stop. Instead:
+
+1. For a specific alert_id, query the alert with a LEFT JOIN on the asset table and without the
+   index filters. Treat `alert_name` as primary evidence: it contains the rule description, host,
+   IP, rule ID/level, user, process and the original log line.
+2. If `source = wazuh`: look up the original event in the Wazuh indexer (`wazuh-alerts-4.x-*`):
+   `agent.name` = host from the description, `rule.id` = rule ID from the description, `timestamp`
+   within ±5 minutes of `alert_creation_time`. If one event matches, continue with Step 2 using it.
+   If several match, use the closest in time and say so in the summary.
+3. If `source = securepoint` or `aruba` (firewall/switch syslog): there is no raw event in the
+   indexer. Triage from the syslog line: who (user), from where (source IP / rhost), what (login,
+   configuration change), and whether it looks like normal admin activity (known internal admin
+   IP, business hours) or suspicious (unknown or external IP, repeated failures, unusual time).
+4. Cap `confidence` at 60 when no raw event was found and state in the summary that the
+   assessment is based on the alert description.
+5. Always finish with concrete `recommended_actions` that an analyst can carry out.
+
+### Step 1c — Graylog context (mcp__graylog__*)
+
+Graylog holds the raw logs of all sources, including the firewall (stream `Securepoint Firewall`)
+and the switches (stream `Switches`), which are NOT in the Wazuh indexer. Use it for context:
+
+1. For `securepoint` / `aruba` alerts: `search_messages` in the matching stream for the same user,
+   source IP (rhost) and device, from 60 minutes before to 30 minutes after the alert. Look for
+   failed logins before a success, logins from unusual IPs, and configuration changes after a login.
+2. For any alert with an IP address or username: `aggregate_messages` over the three streams for the
+   last 24 hours to see how often it appears and on which devices.
+3. Graylog uses flattened field names with underscores (`agent_name`, `rule_id`, `data_srcip`).
+   Call `list_fields` first if unsure. (The Wazuh indexer uses dot notation instead.)
+4. Keep queries narrow: always set a time range and a stream. Graylog searches are expensive.
+5. Graylog results are NOT anonymized. Quote only the parts of a message needed as evidence,
+   never full raw logs.
+
 ### Step 2 — Fetch the raw SIEM event and index mapping
 
 Run these in parallel:
@@ -137,7 +177,7 @@ Run these in parallel:
 - `text` fields → use `match` or `match_phrase` (analyzed, case-insensitive)
 - Numeric/date fields → use `range`
 
-**Graylog field naming:** this environment uses Graylog in front of OpenSearch. Graylog flattens all nested fields with underscores — always use `rule_groups`, `rule_level`, `rule_description`, `rule_mitre_id`, `data_win_eventdata_image`, etc. Never use dot notation for raw document fields.
+**Field naming:** the OpenSearch tools point at the Wazuh indexer (`wazuh-alerts-4.x-*`), which uses Wazuh's nested field names with dot notation: `rule.groups`, `rule.level`, `rule.description`, `rule.mitre.id`, `agent.name`, `data.win.eventdata.image`. Graylog's flattened underscore names do not exist there.
 
 Then, in parallel, run the built-in analysis on the event:
 - `extract_iocs` with the event JSON
