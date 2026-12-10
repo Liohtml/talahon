@@ -1097,7 +1097,7 @@ async fn investigate_handler(
     }
 
     let id = job_id(req.alert_id, s.next_job_millis(now));
-    let prompt = investigation_prompt(&req, &id);
+    let prompt = investigation_prompt(&req, &id, s.config.notify_min_severity);
     let task = investigation_task(
         &id,
         &s.config.group_folder,

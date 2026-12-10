@@ -467,8 +467,13 @@ a known wave. **One MCP tool call** — `mcp__copilot__DispatchNotificationsTool
 — with the report fields (trigger `investigation_complete`). CoPilot does
 the route lookup, formatting, delivery (SMTP direct or Shuffle for
 everything else), and idempotency. Never skip it because of an earlier 403.
-If it fails (also if CoPilot refuses it because the report does not exist
-yet) or no route matched, do not fail the investigation, but put
+Whether a mail goes out is the route's decision (each route has a minimum
+severity). When the investigation prompt (step 3c) names the severity the
+routes start at, `routes_matched 0` below it is expected and needs no hint.
+If the call fails (also a 403, or if CoPilot refuses it because the report
+does not exist yet), routes matched but none was delivered (dispatched 0 and
+skipped 0), or no route matched where step 3c says one must, do not fail
+the investigation, but put
 `[High] IT-Benachrichtigung fehlgeschlagen (<error>) – IT bitte manuell informieren`
 first in recommended_actions of the report you submit in 6b. That report
 is the only place IT reliably sees it: on this lane `send_message` has no

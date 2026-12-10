@@ -19,6 +19,7 @@
 //! | `COPILOT_HTTP_MAX_BODY_BYTES` | `262144` | Request body limit |
 //! | `SESSION_IDLE_HOURS` | `24` | Idle time before a per-user lane is swept |
 //! | `COPILOT_INVESTIGATION_DEDUP_MINUTES` | `10` | Repeat-trigger window (`0` disables) |
+//! | `COPILOT_NOTIFY_MIN_SEVERITY` | unset | Lowest severity the CoPilot notification routes deliver (`Informational`…`Critical`); below it the investigation prompt treats `routes_matched 0` as expected. Unset: every `routes_matched 0` is a failed notification. Invalid value: startup error |
 //! | `COPILOT_HTTP_AUTH_MAX_FAILURES` | `10` | Failed auths per IP before throttling |
 //! | `COPILOT_HTTP_AUTH_WINDOW_SECS` | `300` | Throttle window |
 //! | `COPILOT_PALACE_TIMEOUT_MS` | `30000` | Palace call timeout |
@@ -73,6 +74,30 @@ pub const DEFAULT_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(15);
 /// Env flag: also serve eval records from the legacy, shared
 /// `groups/<folder>/evals/` directory (migration only; forgeable).
 pub const EVALS_LEGACY_GROUP_DIR_ENV: &str = "COPILOT_EVALS_LEGACY_GROUP_DIR";
+/// Env key: lowest severity the customer's CoPilot notification routes
+/// deliver (their `min_severity`). Below it `routes_matched 0` is expected.
+pub const NOTIFY_MIN_SEVERITY_ENV: &str = "COPILOT_NOTIFY_MIN_SEVERITY";
+/// CoPilot report severities, lowest first.
+pub const SEVERITIES: [&str; 5] = ["Informational", "Low", "Medium", "High", "Critical"];
+
+/// Parse [`NOTIFY_MIN_SEVERITY_ENV`]: unset or blank = `None` (every
+/// `routes_matched 0` counts as a failed notification), otherwise one of
+/// [`SEVERITIES`], case-insensitive.
+pub fn parse_notify_min_severity(raw: Option<&str>) -> Result<Option<&'static str>> {
+    let Some(raw) = raw.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Ok(None);
+    };
+    SEVERITIES
+        .iter()
+        .find(|s| s.eq_ignore_ascii_case(raw))
+        .map(|s| Some(*s))
+        .ok_or_else(|| {
+            Error::Config(format!(
+                "{NOTIFY_MIN_SEVERITY_ENV} {raw:?} is not one of {}",
+                SEVERITIES.join(", ")
+            ))
+        })
+}
 
 /// The shared API key. `Debug` never prints the value.
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -194,6 +219,9 @@ pub struct HttpConfig {
     pub max_streams: usize,
     /// Seed the (paused) 15-minute alert digest task on connect.
     pub seed_digest_task: bool,
+    /// `COPILOT_NOTIFY_MIN_SEVERITY`: lowest severity the notification
+    /// routes deliver; `None` = any `routes_matched 0` is a failure.
+    pub notify_min_severity: Option<&'static str>,
 }
 
 impl HttpConfig {
@@ -233,6 +261,7 @@ impl HttpConfig {
             max_pending_per_lane: 8,
             max_streams: 256,
             seed_digest_task: true,
+            notify_min_severity: None,
         }
     }
 
@@ -320,6 +349,8 @@ impl HttpConfig {
         ));
         cfg.palace_host_exec = parse_host_exec(env.get(HOST_EXEC_ENV).as_deref())?;
         cfg.evals_legacy_group_dir = env.get_bool(EVALS_LEGACY_GROUP_DIR_ENV);
+        cfg.notify_min_severity =
+            parse_notify_min_severity(env.get(NOTIFY_MIN_SEVERITY_ENV).as_deref())?;
         Ok(cfg)
     }
 
@@ -442,6 +473,41 @@ mod tests {
 
     fn env(content: &str) -> EnvFile {
         EnvFile::from_str_content(content)
+    }
+
+    #[test]
+    fn notify_min_severity_parses_case_insensitively() {
+        assert_eq!(parse_notify_min_severity(None).unwrap(), None);
+        assert_eq!(parse_notify_min_severity(Some("  ")).unwrap(), None);
+        assert_eq!(
+            parse_notify_min_severity(Some("high")).unwrap(),
+            Some("High")
+        );
+        assert_eq!(
+            parse_notify_min_severity(Some(" Critical ")).unwrap(),
+            Some("Critical")
+        );
+        assert!(parse_notify_min_severity(Some("severe")).is_err());
+        // The process env would override the file value.
+        if std::env::var(NOTIFY_MIN_SEVERITY_ENV).is_ok() {
+            return;
+        }
+        let load = |content: &str| {
+            HttpConfig::from_env(
+                Path::new("/x"),
+                Path::new("/x/g"),
+                chrono_tz::UTC,
+                &env(content),
+            )
+        };
+        assert_eq!(load("").unwrap().notify_min_severity, None);
+        assert_eq!(
+            load("COPILOT_NOTIFY_MIN_SEVERITY=high\n")
+                .unwrap()
+                .notify_min_severity,
+            Some("High")
+        );
+        assert!(load("COPILOT_NOTIFY_MIN_SEVERITY=severe\n").is_err());
     }
 
     #[test]
