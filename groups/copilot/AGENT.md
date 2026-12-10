@@ -458,16 +458,19 @@ Deliver the report via `send_message` with these sections:
 
 ---
 
-#### 6d — Fan out per-customer notifications (best-effort)
+#### 6d — Notify IT via CoPilot (MANDATORY — operator rule 2026-12-09)
 
-After step 6c's analyst delivery, optionally fan the report out to the
-customer's configured Slack/email/Teams/etc. destinations via CoPilot's
-notification engine. **One MCP tool call** —
-`mcp__copilot__DispatchNotificationsTool` — with the report fields.
-CoPilot does the route lookup, formatting, delivery (SMTP direct or
-Shuffle for everything else), and idempotency. **Do not** fail the
-investigation if dispatch errors. Full instructions: `notifications.md`
-(in this group's directory).
+After step 6c's analyst delivery, ALWAYS fan the report out via CoPilot's
+notification engine — every investigation, every verdict (also
+false_positive / benign_true_positive), every severity, also duplicates of
+a known wave. **One MCP tool call** — `mcp__copilot__DispatchNotificationsTool`
+— with the report fields (trigger `investigation_complete`). CoPilot does
+the route lookup, formatting, delivery (SMTP direct or Shuffle for
+everything else), and idempotency. Never skip it because of an earlier 403.
+If it fails, do not fail the investigation, but put
+`[High] IT-Benachrichtigung fehlgeschlagen (<error>) – IT bitte manuell informieren`
+first in recommended_actions and mention it in the final message.
+Full instructions: `notifications.md` (in this group's directory).
 
 ---
 
@@ -569,7 +572,13 @@ All persistent knowledge is stored in **MemPalace** — do not update this AGENT
 
 **At the start of every investigation**, query MemPalace before touching the SIEM (Step 0.5 in the workflow above). Knowledge written during one investigation is automatically available in all future ones.
 
-This AGENT.md is read-only operator configuration. Customer knowledge goes to MemPalace; short operational notes for this group may go to `/workspace/group/MEMORY.md`.
+This AGENT.md is read-only operator configuration. Customer knowledge goes to MemPalace; per-alert findings go to the CoPilot report.
+
+**`/workspace/group/MEMORY.md` is not a case log (operator rule 2026-12-09).** Every line of it is loaded into every future run, and only its first 32 KiB is read at all.
+- Do NOT append per-alert narratives, evidence, timelines or IOC lists there.
+- Change it only when a durable fact changes: an operator rule, an open item opened or closed, a new resolved alert class. At most one line (~200 characters) per change, newest first, in the matching section.
+- Keep the file under 25 KB. If it is larger, shorten or drop the oldest closed items instead of adding.
+- Never remove or rewrite the "STANDING RULES" section.
 
 ---
 *Each client instance has its own credentials in `siem/.env` and `mysql/.env`.*

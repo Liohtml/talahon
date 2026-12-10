@@ -2,8 +2,10 @@
 
 **Audience:** the SOC agent (Talahon), reading this after report write-back.
 **Trigger:** every successful investigation that reaches Step 6c.
-**Failure mode:** best-effort. If notification dispatch fails, log it but
-do **not** fail the investigation.
+**Mandatory:** call it after every investigation (AGENT.md step 6d) —
+every verdict and severity. **Failure mode:** do **not** fail the
+investigation, but report that IT was not notified (see "What to do with
+each outcome").
 
 ---
 
@@ -119,8 +121,8 @@ The endpoint returns a JSON body like:
 
 | Field | Meaning | What to do |
 |-------|---------|------------|
-| `routes_matched: 0` | Customer has no rules for this trigger/severity | Nothing — expected for many customers |
-| `failed > 0` | One or more dispatches errored (Shuffle 4xx, kickoff timeout, etc.) | Mention briefly in your final summary to the analyst (e.g. "note: 1 of 3 notifications failed — check the dispatch log") |
+| `routes_matched: 0` | Customer has no rules for this trigger/severity — nobody was notified | Put `[High] IT-Benachrichtigung: keine Route fuer <customer_code>/<severity> – IT bitte manuell informieren` first in recommended_actions |
+| `failed > 0` | One or more dispatches errored (Shuffle 4xx, kickoff timeout, etc.) | Mention it in your final summary (e.g. "note: 1 of 3 notifications failed — check the dispatch log"); if none succeeded, add the `[High] IT-Benachrichtigung fehlgeschlagen …` action from step 6d |
 | `skipped > 0` | Idempotency hit — these were already dispatched | Don't worry about it — means the agent ran twice for the same alert |
 
 If the curl itself fails (network error, 5xx from CoPilot, JSON parse
@@ -130,9 +132,14 @@ error, etc.):
    failed: <error>")
 2. **Do not retry**, **do not fail the investigation**, **do not block
    the rest of the analyst delivery**
+3. Put `[High] IT-Benachrichtigung fehlgeschlagen (<error>) – IT bitte
+   manuell informieren` first in recommended_actions (AGENT.md step 6d).
+   This includes a 403 from CoPilot: never stop calling the tool because
+   an earlier call was refused.
 
-The investigation report is the primary deliverable. Notifications are
-secondary.
+The investigation report is the primary deliverable, but IT must learn of
+every investigation: if the dispatch did not reach anyone, the report has
+to say so.
 
 ---
 
