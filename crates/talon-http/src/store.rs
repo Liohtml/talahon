@@ -22,6 +22,22 @@ pub trait HttpStore: Send + Sync {
     fn delete_task(&self, id: &str) -> Result<()>;
     /// Tasks belonging to a group folder.
     fn get_tasks_for_group(&self, group_folder: &str) -> Result<Vec<ScheduledTask>>;
+    /// Open (`active`) tasks of `group_folder` per chat JID, for the JIDs
+    /// in `jids` that have any. The default reads the group's tasks; the
+    /// database counts them without reading finished ones.
+    fn active_task_counts(
+        &self,
+        group_folder: &str,
+        jids: &[String],
+    ) -> Result<BTreeMap<String, u64>> {
+        let mut counts = BTreeMap::new();
+        for t in self.get_tasks_for_group(group_folder)? {
+            if t.status == talon_core::types::TaskStatus::Active && jids.contains(&t.chat_jid) {
+                *counts.entry(t.chat_jid).or_insert(0) += 1;
+            }
+        }
+        Ok(counts)
+    }
     /// Stored sessions, keyed by lane session key.
     fn get_session_rows(&self) -> Result<Vec<SessionRow>>;
     /// Insert or update an investigation job.
@@ -94,6 +110,13 @@ impl HttpStore for Db {
     }
     fn get_session_rows(&self) -> Result<Vec<SessionRow>> {
         Db::get_session_rows(self)
+    }
+    fn active_task_counts(
+        &self,
+        group_folder: &str,
+        jids: &[String],
+    ) -> Result<BTreeMap<String, u64>> {
+        Db::active_task_counts_for_jids(self, group_folder, jids)
     }
     fn upsert_investigation(&self, inv: &Investigation) -> Result<()> {
         Db::upsert_investigation(self, inv)

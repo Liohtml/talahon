@@ -193,6 +193,42 @@ impl Db {
         })
     }
 
+    /// Number of open (`active`, or NULL status) tasks of `group_folder` per
+    /// chat JID, for the JIDs in `jids` that have any. Counted by the
+    /// database, so finished tasks (every investigation leaves one) are
+    /// never read. The JID list is bound as one JSON array parameter.
+    pub fn active_task_counts_for_jids(
+        &self,
+        group_folder: &str,
+        jids: &[String],
+    ) -> Result<std::collections::BTreeMap<String, u64>> {
+        let mut counts = std::collections::BTreeMap::new();
+        if jids.is_empty() {
+            return Ok(counts);
+        }
+        let jids_json = serde_json::to_string(jids)?;
+        self.with_read(|conn| {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT chat_jid, COUNT(*) FROM scheduled_tasks \
+                     WHERE group_folder = ?1 AND COALESCE(status, 'active') = 'active' \
+                     AND chat_jid IN (SELECT value FROM json_each(?2)) \
+                     GROUP BY chat_jid",
+                )
+                .db()?;
+            let rows = stmt
+                .query_map(rusqlite::params![group_folder, jids_json], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+                })
+                .db()?;
+            for row in rows {
+                let (jid, n) = row.db()?;
+                counts.insert(jid, u64::try_from(n).unwrap_or(0));
+            }
+            Ok(counts)
+        })
+    }
+
     /// Number of tasks recorded as owned by `owner` (an IPC key, see
     /// [`Db::set_task_owner`]) that are not `completed` — i.e. active and
     /// paused tasks (a NULL status counts as active, like everywhere else).
@@ -975,6 +1011,45 @@ mod tests {
     }
 
     // --- per-lane queries (N-3) ---
+
+    #[test]
+    fn active_task_counts_count_open_tasks_per_jid_of_the_group() {
+        let db = Db::open_in_memory().unwrap();
+        let lane1 = "http:copilot:investigate";
+        let lane2 = "http:copilot:investigate:general-2";
+        for (id, jid, folder, status) in [
+            ("a", lane1, "copilot", TaskStatus::Active),
+            ("b", lane1, "copilot", TaskStatus::Active),
+            ("c", lane1, "copilot", TaskStatus::Completed),
+            ("d", lane2, "copilot", TaskStatus::Paused),
+            ("e", lane2, "other", TaskStatus::Active),
+            (
+                "f",
+                "http:copilot:investigate:phishing",
+                "copilot",
+                TaskStatus::Active,
+            ),
+        ] {
+            db.create_task(&ScheduledTask {
+                chat_jid: jid.into(),
+                group_folder: folder.into(),
+                status,
+                ..task(id)
+            })
+            .unwrap();
+        }
+        let jids = vec![lane1.to_string(), lane2.to_string()];
+        let counts = db.active_task_counts_for_jids("copilot", &jids).unwrap();
+        assert_eq!(counts.get(lane1), Some(&2));
+        // Paused, other group and other lanes do not count.
+        assert_eq!(counts.get(lane2), None);
+        assert_eq!(counts.len(), 1);
+        assert!(
+            db.active_task_counts_for_jids("copilot", &[])
+                .unwrap()
+                .is_empty()
+        );
+    }
 
     #[test]
     fn get_tasks_for_jids_filters_by_jid_newest_first() {

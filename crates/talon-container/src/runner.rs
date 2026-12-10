@@ -106,6 +106,31 @@ pub fn is_valid_session_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
+/// Env var for [`RunnerConfig::start_spacing`] (whole seconds).
+pub const CONTAINER_START_SPACING_ENV: &str = "CONTAINER_START_SPACING_SECS";
+/// Default gap between container starts.
+pub const DEFAULT_START_SPACING: Duration = Duration::from_secs(30);
+/// Upper bound for [`CONTAINER_START_SPACING_ENV`].
+pub const MAX_START_SPACING: Duration = Duration::from_secs(300);
+
+/// Parse [`CONTAINER_START_SPACING_ENV`]: unset, empty or invalid =>
+/// [`DEFAULT_START_SPACING`]; `0` => off; capped at [`MAX_START_SPACING`].
+pub fn start_spacing_setting(raw: Option<&str>) -> Duration {
+    match raw.map(str::trim).filter(|v| !v.is_empty()) {
+        None => DEFAULT_START_SPACING,
+        Some(v) => match v.parse::<u64>() {
+            Ok(secs) => Duration::from_secs(secs).min(MAX_START_SPACING),
+            Err(_) => {
+                tracing::warn!(
+                    value = v,
+                    "invalid {CONTAINER_START_SPACING_ENV}; using the default"
+                );
+                DEFAULT_START_SPACING
+            }
+        },
+    }
+}
+
 /// Interpret a [`CONTAINER_NETWORK_ENV`] value: unset => [`AGENT_NETWORK`];
 /// empty or `default` => `None` (the runtime's default bridge); anything
 /// else is used as-is (validated at launch).
@@ -174,6 +199,11 @@ pub struct RunnerConfig {
     pub max_result_bytes_per_run: usize,
     /// Frames extend the hard timeout up to `hard timeout × this` (min 1).
     pub max_run_time_factor: u32,
+    /// Minimum gap between two container starts (`CONTAINER_START_SPACING_SECS`,
+    /// 0 = off). Every container starts its MCP servers at once; two
+    /// containers starting in the same moment on a small host left several
+    /// of them unavailable for the whole run (no CoPilot write-back).
+    pub start_spacing: Duration,
 }
 
 impl RunnerConfig {
@@ -201,6 +231,7 @@ impl RunnerConfig {
             max_frames_per_run: DEFAULT_MAX_FRAMES_PER_RUN,
             max_result_bytes_per_run: DEFAULT_MAX_RESULT_BYTES_PER_RUN,
             max_run_time_factor: DEFAULT_MAX_RUN_TIME_FACTOR,
+            start_spacing: Duration::ZERO,
         }
     }
 
@@ -221,6 +252,12 @@ impl RunnerConfig {
                 .map(str::to_string)
         });
         out.default_network = network_setting(raw.as_deref());
+        let raw = talon_core::env::process_var(CONTAINER_START_SPACING_ENV).or_else(|| {
+            cfg.env
+                .file_value(CONTAINER_START_SPACING_ENV)
+                .map(str::to_string)
+        });
+        out.start_spacing = start_spacing_setting(raw.as_deref());
         out.mount_options.protected_paths = vec![
             cfg.config_dir.clone(),
             cfg.mount_allowlist_path.clone(),
@@ -567,6 +604,8 @@ impl StartedContainer {
 /// Launches agent containers.
 pub struct ContainerRunner {
     config: RunnerConfig,
+    /// When the last container was started (see [`RunnerConfig::start_spacing`]).
+    last_start: tokio::sync::Mutex<Option<tokio::time::Instant>>,
     runtime: Arc<ContainerRuntime>,
     spawner: Arc<dyn ProcessSpawner>,
     mount_policy: Arc<dyn MountPolicy>,
@@ -596,12 +635,37 @@ impl ContainerRunner {
     ) -> Self {
         Self {
             config,
+            last_start: tokio::sync::Mutex::new(None),
             runtime,
             spawner: Arc::new(TokioProcessSpawner),
             mount_policy,
             redactor,
             audit,
         }
+    }
+
+    /// Wait until [`RunnerConfig::start_spacing`] has passed since the previous
+    /// start, then claim the slot. Waiters queue on the lock, so a burst
+    /// starts one container per gap.
+    async fn wait_for_start_slot(&self, group: &str) {
+        let spacing = self.config.start_spacing;
+        if spacing.is_zero() {
+            return;
+        }
+        let mut last = self.last_start.lock().await;
+        if let Some(prev) = *last {
+            let ready = prev + spacing;
+            let now = tokio::time::Instant::now();
+            if ready > now {
+                tracing::info!(
+                    group,
+                    wait_ms = (ready - now).as_millis() as u64,
+                    "spacing container start"
+                );
+                tokio::time::sleep_until(ready).await;
+            }
+        }
+        *last = Some(tokio::time::Instant::now());
     }
 
     /// Replace the process spawner (tests).
@@ -740,6 +804,7 @@ impl ContainerRunner {
             args = %args_redacted,
             "Container mount configuration"
         );
+        self.wait_for_start_slot(&group.name).await;
         tracing::info!(
             group = %group.name,
             container = %prepared.name,
@@ -2669,6 +2734,79 @@ mod tests {
             result.error.as_deref(),
             Some("Container exited with code 3: boom")
         );
+    }
+
+    #[test]
+    fn start_spacing_setting_parses_defaults_off_and_cap() {
+        assert_eq!(start_spacing_setting(None), DEFAULT_START_SPACING);
+        assert_eq!(start_spacing_setting(Some(" ")), DEFAULT_START_SPACING);
+        assert_eq!(start_spacing_setting(Some("abc")), DEFAULT_START_SPACING);
+        assert_eq!(start_spacing_setting(Some("0")), Duration::ZERO);
+        assert_eq!(start_spacing_setting(Some(" 12 ")), Duration::from_secs(12));
+        assert_eq!(start_spacing_setting(Some("99999")), MAX_START_SPACING);
+
+        let h = harness();
+        assert_eq!(
+            RunnerConfig::new("img", MountLayout::new(&h.root)).start_spacing,
+            Duration::ZERO
+        );
+        if !talon_core::env::process_var_is_set(CONTAINER_START_SPACING_ENV) {
+            let load = |content: &str| {
+                let env = talon_core::env::EnvFile::from_str_content(content);
+                RunnerConfig::from_talon_config(&TalonConfig::from_env(&h.root, env)).start_spacing
+            };
+            assert_eq!(load(""), DEFAULT_START_SPACING);
+            assert_eq!(
+                load("CONTAINER_START_SPACING_SECS=5\n"),
+                Duration::from_secs(5)
+            );
+            assert_eq!(load("CONTAINER_START_SPACING_SECS=0\n"), Duration::ZERO);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn container_starts_are_spaced() {
+        let h = harness();
+        let mut cfg = h.config();
+        cfg.start_spacing = Duration::from_secs(30);
+        let runner = Arc::new(h.runner(cfg, Arc::new(TokioProcessSpawner)));
+        let t0 = tokio::time::Instant::now();
+
+        // The first start goes through at once.
+        runner.wait_for_start_slot("a").await;
+        assert_eq!(t0.elapsed(), Duration::ZERO);
+
+        // Two more asked for at the same moment queue one gap apart.
+        let (r1, r2) = (runner.clone(), runner.clone());
+        let b = tokio::spawn(async move {
+            r1.wait_for_start_slot("b").await;
+            tokio::time::Instant::now()
+        });
+        let c = tokio::spawn(async move {
+            r2.wait_for_start_slot("c").await;
+            tokio::time::Instant::now()
+        });
+        let (tb, tc) = (b.await.unwrap(), c.await.unwrap());
+        let (first, second) = if tb <= tc { (tb, tc) } else { (tc, tb) };
+        assert_eq!(first - t0, Duration::from_secs(30));
+        assert_eq!(second - t0, Duration::from_secs(60));
+
+        // After a quiet period longer than the gap there is no wait.
+        tokio::time::sleep(Duration::from_secs(100)).await;
+        let before = tokio::time::Instant::now();
+        runner.wait_for_start_slot("d").await;
+        assert_eq!(before.elapsed(), Duration::ZERO);
+    }
+
+    #[tokio::test]
+    async fn zero_spacing_never_waits() {
+        let h = harness();
+        let runner = h.runner(h.config(), Arc::new(TokioProcessSpawner));
+        let t0 = std::time::Instant::now();
+        for _ in 0..3 {
+            runner.wait_for_start_slot("a").await;
+        }
+        assert!(t0.elapsed() < Duration::from_secs(1));
     }
 
     #[test]

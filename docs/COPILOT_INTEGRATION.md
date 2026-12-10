@@ -618,8 +618,27 @@ slot, and a container that only waits for input (an idle chat) is closed to
 make room. A running investigation or answer is not interrupted, so keep
 `MAX_CONCURRENT_CONTAINERS` high enough that a slot frees up soon.
 
+**Several general lanes.** Alerts without a specialist — today that is every
+alert, as long as CoPilot sends no category — all queue on the one general
+lane and are worked on one after the other. `COPILOT_INVESTIGATION_LANES=2`
+(up to 4) spreads them: each new alert goes to the general lane with the
+fewest open jobs (`http:copilot:investigate`, then
+`http:copilot:investigate:general-2`, …), each with its own session and state
+directory (`sessions/copilot-investigate-general-<n>/`). `GET /evals` and
+`POST /session/reset` with scope `investigate` cover them. All four are
+registered whatever the setting, so a job queued before the setting was
+lowered still runs. The lanes share the group directory, so two
+investigations can edit `MEMORY.md` at the same time; keep entries short.
+
+**Starts are spaced.** Two containers starting in the same moment each start
+all their MCP servers at once. On a 4-CPU host this left the CoPilot,
+OpenSearch, Wazuh and Velociraptor servers unavailable for the whole run, so
+the investigation was never written back. Talahon therefore waits
+`CONTAINER_START_SPACING_SECS` (default 30, `0` = off) between two container
+starts; a burst starts one container per gap.
+
 **Parallel work needs capacity.** Each lane runs one investigation at a time,
-so up to six can run at once (plus chats). The model server has to serve
+so up to nine can run at once (plus chats). The model server has to serve
 that many requests in parallel, and its context window is shared between
 them on servers that split one window across slots.
 
@@ -627,6 +646,7 @@ them on servers that split one window across slots.
 
 | Key | Default | Meaning |
 |---|---|---|
+| `COPILOT_INVESTIGATION_LANES` | `1` | General lanes (1–4) for alerts without a specialist; new alerts go to the one with the fewest open jobs |
 | `COPILOT_SPECIALISTS` | `all` | Which specialists alerts are routed to: `all`, `off`, or a list such as `ransomware,phishing`. Work already queued for a specialist that is switched off still runs |
 | `COPILOT_SPECIALIST_<NAME>_MCP_SERVERS` | built-in list | MCP servers for that specialist, e.g. `COPILOT_SPECIALIST_PHISHING_MCP_SERVERS=copilot,mysql,opensearch,cve`; `*` gives it every server |
 

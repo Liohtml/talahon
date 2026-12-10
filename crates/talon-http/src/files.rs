@@ -295,7 +295,7 @@ pub(crate) fn read_investigation_evals(
             Ok(found) => found,
             Err(e) if evals_from_general_lane(sources, lane_key) => return Err(e),
             Err(e) => {
-                tracing::warn!(lane = %lane_key, err = %e, "skipping a specialist lane's evals directory");
+                tracing::warn!(lane = %lane_key, err = %e, "skipping an investigation lane's evals directory");
                 continue;
             }
         };
