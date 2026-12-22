@@ -124,8 +124,19 @@ RUN . /tmp/mcp-versions.env \
 RUN . /tmp/mcp-versions.env \
     && python3 -m venv /opt/mempalace \
     && /opt/mempalace/bin/pip install --quiet \
-       "chromadb==${CHROMADB_VERSION}" "pyyaml==${PYYAML_VERSION}" \
+       "chromadb==${CHROMADB_VERSION}" "tokenizers==${TOKENIZERS_VERSION}" "pyyaml==${PYYAML_VERSION}" \
        "mempalace==${MEMPALACE_VERSION}"
+
+# chromadb's embedding model (all-MiniLM-L6-v2, ~90 MB). Containers cannot
+# download it. chromadb checks the archive against the SHA-256 it ships; the
+# last line fails the build if the model does not work.
+RUN set -eux; \
+    HOME=/tmp/model-home /opt/mempalace/bin/python3 -c "from chromadb.utils.embedding_functions import ONNXMiniLM_L6_V2 as E; assert len(E()(['x'])[0]) == 384"; \
+    mkdir -p /opt/mempalace-model; \
+    mv /tmp/model-home/.cache/chroma/onnx_models/all-MiniLM-L6-v2 /opt/mempalace-model/; \
+    rm -rf /tmp/model-home /opt/mempalace-model/all-MiniLM-L6-v2/onnx.tar.gz; \
+    chmod -R a+rX /opt/mempalace-model; \
+    test -s /opt/mempalace-model/all-MiniLM-L6-v2/onnx/model.onnx
 
 # Byte-compile everything now: the runtime root filesystem is read-only.
 RUN python3 -m compileall -q /opt >/dev/null || true

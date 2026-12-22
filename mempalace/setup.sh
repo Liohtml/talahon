@@ -53,7 +53,7 @@ echo "Installing mempalace and chromadb (this may take a minute)..."
 source "$SCRIPT_DIR/../container/mcp-versions.env"
 "$VENV_DIR/bin/pip" install --quiet --upgrade pip
 "$VENV_DIR/bin/pip" install --quiet \
-    "chromadb==${CHROMADB_VERSION}" "pyyaml==${PYYAML_VERSION}" "mempalace==${MEMPALACE_VERSION}"
+    "chromadb==${CHROMADB_VERSION}" "tokenizers==${TOKENIZERS_VERSION}" "pyyaml==${PYYAML_VERSION}" "mempalace==${MEMPALACE_VERSION}"
 echo "Dependencies installed  ✓"
 
 # ── Palace data directory ─────────────────────────────────────────────────────

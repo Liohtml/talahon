@@ -13,6 +13,7 @@
 //! | `COPILOT_HTTP_MAX_CONNECTIONS` | `512` | Open connections across all peers |
 //! | `COPILOT_HTTP_MAX_CONNECTIONS_PER_IP` | `320` | Open connections per peer IP (CoPilot usually connects from one address, so keep it above `COPILOT_HTTP_MAX_STREAMS`) |
 //! | `COPILOT_HTTP_HEADER_TIMEOUT_SECS` | `15` | Time a client has to send complete request headers |
+//! | `COPILOT_EXTRA_MCP_DIRS` | empty | Comma-separated directories under the project root mounted read-only at `/workspace/extra/<dir>` in every CoPilot lane, for MCP servers of your own. Each also has to be in the mount allowlist |
 //! | `COPILOT_JID` | `http:copilot` | Base lane JID |
 //! | `COPILOT_GROUP_FOLDER` | `copilot` | Group folder the lanes run in |
 //! | `COPILOT_HTTP_CORS_ORIGINS` | empty | Comma-separated allowed browser origins (`*` allowed explicitly) |
@@ -49,6 +50,7 @@ use talon_core::{Error, Result};
 use crate::files::EVALS_DIR;
 use crate::lanes::INVESTIGATE_SESSION_KEY;
 use crate::palace::{HOST_EXEC_ENV, HOST_EXEC_UNSAFE};
+use crate::server::COPILOT_MOUNTS;
 
 /// Default listen port (used when `COPILOT_HTTP_PORT` is unset).
 pub const DEFAULT_PORT: u16 = 3100;
@@ -143,6 +145,9 @@ pub struct HttpConfig {
     pub base_jid: String,
     /// Group folder every lane runs in.
     pub group_folder: String,
+    /// `COPILOT_EXTRA_MCP_DIRS`: further directories under `project_root`
+    /// every CoPilot lane gets read-only, beside the built-in ones.
+    pub extra_mcp_dirs: Vec<String>,
     /// Project root (`mempalace/`, `siem/`, ... live below it).
     pub project_root: PathBuf,
     /// `<project_root>/groups`.
@@ -211,6 +216,7 @@ impl HttpConfig {
             api_key: ApiKey::unset(),
             base_jid: DEFAULT_BASE_JID.to_string(),
             group_folder: DEFAULT_GROUP_FOLDER.to_string(),
+            extra_mcp_dirs: Vec::new(),
             groups_dir: project_root.join("groups"),
             data_dir: project_root.join("data"),
             evals_legacy_group_dir: false,
@@ -281,6 +287,9 @@ impl HttpConfig {
                 )));
             }
             cfg.group_folder = folder;
+        }
+        if let Some(dirs) = env.get("COPILOT_EXTRA_MCP_DIRS") {
+            cfg.extra_mcp_dirs = parse_extra_mcp_dirs(&dirs)?;
         }
         cfg.api_key = ApiKey::new(env.file_value("HTTP_API_KEY").unwrap_or_default().trim());
         if let Some(origins) = env.get("COPILOT_HTTP_CORS_ORIGINS") {
@@ -408,6 +417,37 @@ fn is_valid_base_jid(jid: &str) -> bool {
         && jid.len() <= 128
         && !jid.ends_with(':')
         && jid.bytes().all(|b| b.is_ascii_graphic())
+}
+
+/// Parse `COPILOT_EXTRA_MCP_DIRS`: comma-separated names of directories
+/// directly under the project root. Lower-case letters, digits, `-` and `_`
+/// only (no path, no dotfile). Directories the lanes already have and the
+/// host's own state are refused.
+pub fn parse_extra_mcp_dirs(raw: &str) -> Result<Vec<String>> {
+    const HOST_DIRS: [&str; 3] = ["store", "data", "groups"];
+    let mut out: Vec<String> = Vec::new();
+    for item in raw.split(',').map(str::trim).filter(|i| !i.is_empty()) {
+        let valid = item.len() <= 64
+            && item.as_bytes()[0].is_ascii_alphanumeric()
+            && item
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_');
+        if !valid {
+            return Err(Error::Config(format!(
+                "COPILOT_EXTRA_MCP_DIRS entry {item:?} is not a directory name (a-z, 0-9, '-', '_')"
+            )));
+        }
+        if HOST_DIRS.contains(&item)
+            || COPILOT_MOUNTS.iter().any(|(dir, _)| *dir == item)
+            || out.iter().any(|dir| dir == item)
+        {
+            return Err(Error::Config(format!(
+                "COPILOT_EXTRA_MCP_DIRS entry {item:?} is reserved, built in or listed twice"
+            )));
+        }
+        out.push(item.to_string());
+    }
+    Ok(out)
 }
 
 /// Parse `COPILOT_HTTP_CORS_ORIGINS`: comma-separated `http(s)://host[:port]`
@@ -696,6 +736,32 @@ mod tests {
         assert!(parse_cors_origins("https://a.example/path").is_err());
         assert!(parse_cors_origins("ftp://a").is_err());
         assert!(parse_cors_origins("").unwrap().is_empty());
+    }
+
+    #[test]
+    fn extra_mcp_dirs_are_plain_names() {
+        assert_eq!(
+            parse_extra_mcp_dirs(" intel-mcp, assets_mcp ,").unwrap(),
+            ["intel-mcp", "assets_mcp"]
+        );
+        assert!(parse_extra_mcp_dirs("").unwrap().is_empty());
+        for bad in [
+            "../etc",
+            "/etc",
+            "a/b",
+            ".git",
+            ".env",
+            "-x",
+            "Intel",
+            "store",
+            "data",
+            "groups",
+            "siem",
+            "mempalace-data",
+            "a,a",
+        ] {
+            assert!(parse_extra_mcp_dirs(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

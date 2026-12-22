@@ -69,4 +69,15 @@ else
     exit 1
 fi
 
+# Search needs chromadb's embedding model. chromadb looks for it under $HOME,
+# which is an empty tmpfs in a container, and otherwise downloads it, which
+# the agent network does not allow (every search then timed out). The image
+# carries the model; link it to where chromadb looks.
+MODEL_DIR="/opt/mempalace-model/all-MiniLM-L6-v2"
+MODEL_LINK="${HOME:-/nonexistent}/.cache/chroma/onnx_models/all-MiniLM-L6-v2"
+if [[ -d "$MODEL_DIR" && ! -e "$MODEL_LINK" ]]; then
+    { mkdir -p "$(dirname "$MODEL_LINK")" && ln -s "$MODEL_DIR" "$MODEL_LINK"; } 2>/dev/null ||
+        echo "[mempalace] cannot link the embedding model below \$HOME; search will fail offline" >&2
+fi
+
 exec "$PYTHON" "$SCRIPT_DIR/palace_call.py"

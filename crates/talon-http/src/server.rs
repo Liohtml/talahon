@@ -61,7 +61,7 @@ use crate::validate::{
 /// container entrypoint chowns it to `mcp-palace`, so the agent uid cannot
 /// reach it, and the host never runs palace code against it by default
 /// (MYTH-01, see [`crate::palace`]).
-const COPILOT_MOUNTS: &[(&str, bool)] = &[
+pub(crate) const COPILOT_MOUNTS: &[(&str, bool)] = &[
     ("siem", true),
     ("mysql", true),
     ("copilot-mcp", true),
@@ -326,10 +326,12 @@ impl HttpState {
 fn base_group(config: &HttpConfig) -> RegisteredGroup {
     let additional_mounts = COPILOT_MOUNTS
         .iter()
+        .copied()
+        .chain(config.extra_mcp_dirs.iter().map(|dir| (dir.as_str(), true)))
         .map(|(dir, readonly)| AdditionalMount {
             host_path: config.project_root.join(dir).to_string_lossy().into_owned(),
-            container_path: Some((*dir).to_string()),
-            readonly: *readonly,
+            container_path: Some(dir.to_string()),
+            readonly,
         })
         .collect();
     RegisteredGroup {
@@ -1526,4 +1528,24 @@ async fn message(State(st): State<HttpState>, body: Result<Bytes, BytesRejection
     res.headers_mut()
         .insert("x-accel-buffering", HeaderValue::from_static("no"));
     Ok(res)
+}
+
+#[cfg(test)]
+mod mount_tests {
+    use super::*;
+
+    #[test]
+    fn extra_mcp_dirs_are_mounted_read_only_beside_the_built_in_ones() {
+        let mut config = HttpConfig::new("/opt/talahon");
+        config.extra_mcp_dirs = vec!["intel-mcp".to_string()];
+        let mounts = base_group(&config)
+            .container_config
+            .unwrap()
+            .additional_mounts;
+        assert_eq!(mounts.len(), COPILOT_MOUNTS.len() + 1);
+        let extra = mounts.last().unwrap();
+        assert_eq!(extra.host_path, "/opt/talahon/intel-mcp");
+        assert_eq!(extra.container_path.as_deref(), Some("intel-mcp"));
+        assert!(extra.readonly);
+    }
 }
