@@ -2,6 +2,10 @@
 
 All notable changes to Talon are documented in this file.
 
+## [3.2.2] - 2026-12-22
+
+- fix: offline agent tools (KEV mirror, extra MCP directories, embedding model in the image) (#35)
+
 ## [3.2.1] - 2026-12-02
 
 - fix: compaction on every step, lost verdicts and cut-off follow-up turns (#29)
