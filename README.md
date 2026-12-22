@@ -402,7 +402,8 @@ echo 'TALAHON_CVE_MCP=offline' >> cve-mcp/.env
 ```
 
 The host needs outbound HTTPS to `nvd.nist.gov`, `epss.empiricalsecurity.com`
-and `www.cisa.gov`, and nothing else. Sizes, tools and details:
+and `www.cisa.gov` (or, if that refuses, CISA's copy on
+`raw.githubusercontent.com`), and nothing else. Sizes, tools and details:
 [docs/CVE_OFFLINE.md](docs/CVE_OFFLINE.md).
 
 Services on the Talahon host are reachable from containers as

@@ -10,6 +10,7 @@
 //! | NVD CVE data feeds (JSON 2.0) | `https://nvd.nist.gov/feeds/json/cve/2.0/nvdcve-2.0-<name>.json.gz` and `.meta` | `nvd.nist.gov` |
 //! | EPSS daily scores | `https://epss.empiricalsecurity.com/epss_scores-current.csv.gz` | `epss.empiricalsecurity.com` |
 //! | CISA KEV catalogue | `https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json` | `www.cisa.gov` |
+//! | the same catalogue, only if that fails | [`KEV_MIRROR_URL`] (CISA's own repository `cisagov/kev-data`) | `raw.githubusercontent.com` |
 //!
 //! ## What a run does
 //! 1. Takes the lock `<dir>/.cve-sync.lock` (a second run exits at once).
@@ -31,7 +32,8 @@
 //! file.
 //!
 //! ## What a download may do
-//! Only `https` (the test hook aside), only the three hosts above, a
+//! Only `https` (the test hook aside), only the first three hosts above plus
+//! that one mirror URL (no other path on its host, no redirect from it), a
 //! redirect only to the same host (EPSS's `-current` name redirects to the
 //! dated file), a size limit per file and a deadline per request. Nothing
 //! from the downloads is executed or interpreted beyond the three parsers.
@@ -67,6 +69,12 @@ pub const EPSS_URL: &str = "https://epss.empiricalsecurity.com/epss_scores-curre
 /// The CISA KEV catalogue.
 pub const KEV_URL: &str =
     "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json";
+/// CISA's own copy of the catalogue on GitHub. `www.cisa.gov` answers 403 to
+/// many data-centre networks; this copy is fetched when it cannot be read
+/// there. The host also serves everybody else's files, so it is not on
+/// [`ALLOWED_HOSTS`]: exactly this URL is allowed.
+pub const KEV_MIRROR_URL: &str =
+    "https://raw.githubusercontent.com/cisagov/kev-data/main/known_exploited_vulnerabilities.json";
 /// The oldest yearly NVD feed (it also holds the CVEs of 1999–2001).
 pub const NVD_FIRST_YEAR: i32 = 2002;
 /// NVD data older than this is refreshed with a full pass: the `modified`
@@ -114,6 +122,8 @@ pub struct Sources {
     pub epss_url: String,
     /// URL of the KEV catalogue.
     pub kev_url: String,
+    /// Fetched when `kev_url` fails; allowed as this exact URL only.
+    pub kev_mirror_url: String,
     /// Hosts that may be contacted.
     pub allowed_hosts: Vec<String>,
     /// Refuse anything but `https`. Always true outside tests.
@@ -133,6 +143,7 @@ impl Sources {
             nvd_base: NVD_FEED_BASE.to_string(),
             epss_url: EPSS_URL.to_string(),
             kev_url: KEV_URL.to_string(),
+            kev_mirror_url: KEV_MIRROR_URL.to_string(),
             allowed_hosts: ALLOWED_HOSTS.iter().map(|h| (*h).to_string()).collect(),
             https_only: true,
             years: (NVD_FIRST_YEAR..=now.year().max(NVD_FIRST_YEAR)).collect(),
@@ -143,7 +154,8 @@ impl Sources {
 }
 
 /// `url` parsed, if a sync may contact it: `https` (unless the test hook
-/// allows `http`), a host on the list, no credentials in the URL.
+/// allows `http`), a host on the list or the exact KEV mirror URL, no
+/// credentials in the URL.
 ///
 /// # Errors
 /// The URL is not acceptable; the message names the reason, never more than
@@ -157,7 +169,7 @@ pub fn ensure_allowed(url: &str, sources: &Sources) -> anyhow::Result<reqwest::U
     if !parsed.username().is_empty() || parsed.password().is_some() {
         bail!("refusing {host}: a URL with credentials");
     }
-    if !sources.allowed_hosts.iter().any(|h| h == &host) {
+    if url != sources.kev_mirror_url && !sources.allowed_hosts.iter().any(|h| h == &host) {
         bail!("refusing {host}: not one of the hosts a CVE sync may contact");
     }
     Ok(parsed)
@@ -523,14 +535,29 @@ pub async fn sync(
     tracing::info!(scores = epss.rows, "EPSS scores imported");
 
     // --- KEV ---
-    report.downloaded_bytes += fetcher
+    report.downloaded_bytes += match fetcher
         .download(
             &sources.kev_url,
             "KEV catalogue",
             limits.kev,
             &workspace.download,
         )
-        .await?;
+        .await
+    {
+        Ok(bytes) => bytes,
+        Err(primary) => {
+            tracing::warn!(error = %format!("{primary:#}"), "trying CISA's copy on GitHub");
+            fetcher
+                .download(
+                    &sources.kev_mirror_url,
+                    "KEV catalogue (mirror)",
+                    limits.kev,
+                    &workspace.download,
+                )
+                .await
+                .map_err(|mirror| anyhow!("{primary:#}; {mirror:#}"))?
+        }
+    };
     let file = File::open(&workspace.download).context("opening the downloaded KEV catalogue")?;
     let (returned, outcome) = tokio::task::spawn_blocking(move || {
         let outcome = import_kev(&mut writer, file, limits.kev);
@@ -752,6 +779,7 @@ mod tests {
             nvd_base: format!("{}/nvd", server.uri()),
             epss_url: format!("{}/epss/current.csv.gz", server.uri()),
             kev_url: format!("{}/kev.json", server.uri()),
+            kev_mirror_url: format!("{}/kev-mirror.json", server.uri()),
             allowed_hosts: vec!["127.0.0.1".to_string()],
             https_only: false,
             years: vec![2025, 2026],
@@ -791,7 +819,7 @@ mod tests {
         let official = Sources::official(at("2026-11-17T00:00:00Z"));
         assert_eq!(official.years.first(), Some(&2002));
         assert_eq!(official.years.last(), Some(&2026));
-        for url in [NVD_FEED_BASE, EPSS_URL, KEV_URL] {
+        for url in [NVD_FEED_BASE, EPSS_URL, KEV_URL, KEV_MIRROR_URL] {
             assert!(ensure_allowed(url, &official).is_ok(), "{url}");
         }
         for url in [
@@ -800,6 +828,7 @@ mod tests {
             "https://evil.example/nvd.nist.gov",
             "https://user:pw@nvd.nist.gov/x",
             "https://raw.githubusercontent.com/x",
+            "https://raw.githubusercontent.com/cisagov/kev-data/main/other.json",
             "file:///etc/passwd",
             "not a url",
         ] {
@@ -974,6 +1003,43 @@ mod tests {
         .await;
         mount_epss_kev(&server).await;
         assert_failed_run_changes_nothing(&server, &db, &before, sources(&server), "SHA-256").await;
+    }
+
+    #[tokio::test]
+    async fn the_kev_mirror_is_used_only_when_cisa_refuses() {
+        let dir = tempfile::tempdir().unwrap();
+        let (server, db, _) = synced(dir.path()).await;
+        assert_eq!(requests_for(&server, "/kev-mirror.json").await, 0);
+        server.reset().await;
+        for year in ["2025", "2026"] {
+            let id = format!("CVE-{year}-0001");
+            mount_feed(
+                &server,
+                year,
+                &feed(&[(&id, "2026-03-01T00:00:00.000", "c")]),
+            )
+            .await;
+        }
+        Mock::given(method("GET"))
+            .and(path("/epss/current.csv.gz"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(gz(EPSS.as_bytes())))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/kev.json"))
+            .respond_with(ResponseTemplate::new(403))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/kev-mirror.json"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(KEV))
+            .mount(&server)
+            .await;
+        let report = sync(&db, sources(&server), true, at("2026-11-17T03:00:00Z"))
+            .await
+            .unwrap();
+        assert_eq!(report.kev_count, 1);
+        assert_eq!(requests_for(&server, "/kev-mirror.json").await, 1);
     }
 
     #[tokio::test]

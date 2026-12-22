@@ -42,14 +42,15 @@ To go back, remove the line from `cve-mcp/.env`; `talahon setup cve-sync
 ## Firewall
 
 The **host** (not the containers) needs outbound HTTPS (TCP 443) to exactly
-these three names. A redirect to any other host is refused, so nothing else
-is needed:
+these names. A redirect to any other host is refused, so nothing else is
+needed:
 
 | Host | What is fetched |
 |---|---|
 | `nvd.nist.gov` | `/feeds/json/cve/2.0/nvdcve-2.0-<year>.json.gz`, `nvdcve-2.0-modified.json.gz` and the `.meta` file of each |
 | `epss.empiricalsecurity.com` | `/epss_scores-current.csv.gz` (redirects to the dated file on the same host) |
 | `www.cisa.gov` | `/sites/default/files/feeds/known_exploited_vulnerabilities.json` |
+| `raw.githubusercontent.com` | `/cisagov/kev-data/main/known_exploited_vulnerabilities.json`, CISA's own copy; only when `www.cisa.gov` cannot be read (it answers 403 to many data-centre networks) |
 
 No API key or account is used, and the requests carry nothing about the
 installation except its IP address and the user agent `talahon/<version>`.
@@ -68,7 +69,7 @@ The agent network needs no internet rule for the CVE server any more
 - Every NVD feed is verified against the SHA-256 in its `.meta` file. EPSS
   and KEV publish no checksum; they are checked for shape (header, value
   ranges, KEV's own entry count) and size.
-- Limits: `https` only, the three hosts above only, a size limit per file
+- Limits: `https` only, the hosts above only (on GitHub that one file), a size limit per file
   (compressed and decompressed), a deadline per request.
 - The new database is built in a working file beside the old one, checked
   (`PRAGMA quick_check`) and renamed over it. If anything fails (a source
